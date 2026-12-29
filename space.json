@@ -1,0 +1,8 @@
+{
+  "description": "mwa-dev development clone of the Mwa hub space",
+  "entry": "client/dist/index.html",
+  "name": "mwa-dev",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "mwa-dev"
+}

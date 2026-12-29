@@ -1,0 +1,3 @@
+ALTER TABLE cloths ADD COLUMN tile_w INTEGER NOT NULL DEFAULT 1;
+--> statement-breakpoint
+ALTER TABLE cloths ADD COLUMN tile_h INTEGER NOT NULL DEFAULT 1;

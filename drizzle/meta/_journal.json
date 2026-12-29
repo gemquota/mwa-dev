@@ -1,0 +1,153 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1797943420055,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797943420055,
+      "tag": "0002_muse_hub_schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797953375933,
+      "tag": "0003_cards_and_tile_layout",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797954637927,
+      "tag": "0004_work_items_tracker",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797955244585,
+      "tag": "0005_files_snapshot_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797977959167,
+      "tag": "0006_handoffs_and_task_management",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797981691819,
+      "tag": "0007_drawer_custom_items",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797983147688,
+      "tag": "0008_drawer_shortcuts_and_hidden_entries",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1797983147688,
+      "tag": "0009_drawer_item_icon",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1798048574093,
+      "tag": "0010_integration_bridge",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798111108505,
+      "tag": "0011_integration_mailbox_proof",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1798319476414,
+      "tag": "0012_merge_duplicate_chats_folders",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1798332754459,
+      "tag": "0013_spaces_registry",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1798332914601,
+      "tag": "0014_github_sync",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1798334082652,
+      "tag": "0015_rename_muse_space_to_mwa",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1798344800645,
+      "tag": "0016_integration_inbox_outbox_connector_operations",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1798538181874,
+      "tag": "0017_cloths_and_tapestries",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1798539681946,
+      "tag": "0018_cloth_width_percent",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1798571345118,
+      "tag": "0019_cloth_tile_size",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1798574332387,
+      "tag": "0020_github_repos_mwa_pub_mwa_dev",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1798575228427,
+      "tag": "0021_nested_cloth_thread_sizes",
+      "breakpoints": true
+    }
+  ]
+}

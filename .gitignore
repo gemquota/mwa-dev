@@ -1,0 +1,11 @@
+app.db
+app.db-*
+blobs/
+node_modules/
+audits/
+.harness/
+.space-build*/
+client/dist/
+server/dist/
+*.muse-github-snapshot-sync.json
+*.muse-github-snapshot-sync.json.tmp-*

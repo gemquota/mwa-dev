@@ -1,0 +1,1 @@
+ALTER TABLE cloths ADD COLUMN width integer NOT NULL DEFAULT 100;
