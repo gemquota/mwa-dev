@@ -1,5 +1,6 @@
 # Vercel serves only docs/ (prebuilt client) + api/actions.mjs
-# (dependency-free demo server). Everything else — especially
+# (dependency-free private hosted server; data lives in a private
+# Blob store, never in the deployment). Everything else — especially
 # package.json/bun.lock with host-local file: tarball paths, which
 # break Vercel's function dependency install — stays out of the
 # deployment. The GitHub repo still carries the full source.

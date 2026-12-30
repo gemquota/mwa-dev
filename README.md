@@ -59,29 +59,39 @@ non-registry input, stated plainly rather than papered over.
 ## GitHub Pages build
 
 Pages serves the static client from `docs/` (branch `main`, folder
-`/docs`) at https://gemquota.github.io/mwa-dev/. There is no Space
-server behind it, so on a `*.github.io` host the client renders a
-read-only standalone demo (`client/src/standalone.tsx`): sample
-threads/cloths/tapestries, a keyword-matching Loom routing demo,
-sample spaces and work — clearly labelled, no live data, no writes.
-The real app is the mwa-dev Space in Muse, whose host never matches
-the standalone check, so live behaviour is unchanged. Append
-`?standalone=1` to any build URL to preview the shim.
+`/docs`) at https://gemquota.github.io/mwa-dev/. The Pages client
+talks cross-origin to the private hosted server below and shows the
+same password login; the live Space host never matches the hosted
+check, so live behaviour is unchanged. Append `?standalone=1` to
+any build URL to preview the read-only sample shim.
 
-## Public demo server (Vercel)
+## Hosted hub (Vercel + GitHub Pages)
 
-Dayne asked for a real server behind the deployed hub. The live
-Space server (agent tasks, sync, connectors, private hub data)
-cannot and must not run publicly, so `api/actions.mjs` is a
-dependency-free Vercel serverless function speaking the same action
-protocol (`POST {action, args}` → `{data}` / `{error}`, GET =
-health) and serving a seeded demo hub from memory: sample threads,
-cloths/tapestries, spaces and work; core mutations work in-memory
-and reset when the function recycles; agent/sync/connector actions
-refuse honestly. No app.db, private data or secrets are published.
-`vercel.json` serves the prebuilt `docs/` client and rewrites
-`/actions` to the function. The GitHub Pages client points at
-https://mwa-dev.vercel.app/actions (CORS: Pages + Vercel origins);
-if that server is unreachable, Pages falls back to the read-only
-shim in `client/src/standalone.tsx`. A "Demo server · sample data"
-chip marks every public-host render. The live Space is unchanged.
+Dayne's real hub, hosted so the webapp works outside the Muse
+Space: https://mwa-dev.vercel.app/ (Pages mirror:
+https://gemquota.github.io/mwa-dev/, same client, cross-origin to
+the same server). `api/actions.mjs` is a dependency-free Vercel
+function speaking the Space action protocol, backed by a **private
+Vercel Blob store** (`mwa-dev-private`, Sydney) holding the hub
+document, messages document and auth document. Single-user
+password login gates every data action; unauthenticated requests
+read nothing but health/auth status. First run is claimed with the
+one-time setup code in the project's `MWA_SETUP_CODE` env var
+(read it in the Vercel dashboard, then choose a password; the code
+is dead after setup). Sessions are HMAC-signed, 30 days, HttpOnly
+cookie same-origin plus bearer token for the Pages client.
+
+Real data arrives only through the private import action
+(`__import`, `MWA_IMPORT_TOKEN` header), fed by
+`scripts/export-hosted-state.mjs` run locally against `app.db`.
+Private data, app.db and secrets are never committed. The export
+excludes integration-bridge tables, connector operations, file
+preview contents and credential-shaped meta. Edits on the hosted
+hub persist in Blob storage across recycles and redeploys; it is a
+snapshot fork of the Space hub at import time, not a live sync —
+re-import to refresh (that overwrites hosted edits). No Muse
+agent runs on this host: messages save and route (loom scope +
+exactly-once enforced server-side), agent replies, sync and
+connectors refuse honestly and stay in the Space. The read-only
+standalone shim (`client/src/standalone.tsx`, sample content) is
+only for `file:` / `?standalone=1` now.
