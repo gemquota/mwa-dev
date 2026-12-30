@@ -8,10 +8,12 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { useMutation } from "@tanstack/react-query";
 import {
   Archive,
   ArrowLeft,
+  ChevronDown,
   ArrowRight,
   Info,
   LayoutGrid,
@@ -28,9 +30,7 @@ import {
   clampRowWidth,
   folderPath,
   isMainChat,
-  loomClothIdOf,
-  loomTierLabel,
-  loomTierOf,
+  loomClothIdOf, loomTierOf,
   metaNum,
   metaStr,
   nodeArt,
@@ -39,7 +39,7 @@ import {
   tileSize,
   timeAgo,
   useHub,
-  type Node,
+  type Node
 } from "./shared";
 
 // ------------------------------------------------------------ view toggle
@@ -149,7 +149,7 @@ export function RowWidthHandle({
       data-resize-handle
       aria-label={`Resize ${label} width, currently ${pct} percent. Drag to resize, or focus and use left and right arrow keys.`}
       title="Drag to resize width"
-      className={`absolute bottom-0 right-0 z-20 flex h-10 w-10 cursor-ew-resize touch-none items-end justify-end rounded-tl-2xl p-1.5 shadow-sm ${
+      className={`absolute bottom-0 right-0 z-20 flex h-10 w-10 cursor-ew-resize touch-none items-end justify-end rounded-br-[10px] rounded-tl-[10px] p-1.5 shadow-sm ${
         active
           ? "bg-[var(--accent)] text-[var(--on-accent)]"
           : "bg-[var(--accent)] text-[var(--on-accent)]"
@@ -435,23 +435,351 @@ export function announceHeldItem(key: string): void {
   window.dispatchEvent(new CustomEvent<string>(HELD_ITEM_EVENT, { detail: key }));
 }
 
+// ------------------------------------------------------------ tile tab
+//
+// The cloth/tapestry folder's chrome (2026-12-30, corrected
+// same day: arrow tabs are for cloths and tapestries only —
+// threads are the base and keep the old way, below). A little
+// ∨ tab hangs from the top centre of the folder border; the
+// face stays clean, its contents inside the border. Tapping
+// the tab expands the full title and the folder's icons
+// downward out of the tab as an overlay panel. Long-pressing
+// the title — the folder name or the panel title — picks the
+// folder up to move it, and the held item's resize button
+// appears for resizing; a quick tap on the title talks to the
+// folder. One panel open at a time; picking anything up,
+// tapping elsewhere, or Escape retracts it. (Non-thread node
+// tiles in other collections use the same tab; thread tiles
+// never do — they persistently show title, buttons and icon,
+// and long-press anywhere on them picks them up.)
+
+export const TILE_TAB_EVENT = "mwa-tile-tab";
+export const TILE_PICKED_UP_EVENT = "mwa-tile-picked-up";
+
+export function announceTilePickedUp(): void {
+  window.dispatchEvent(new Event(TILE_PICKED_UP_EVENT));
+}
+
+export function TileTab({
+  label,
+  title,
+  onTitleClick,
+  titleHint,
+  meta,
+  tiny = false,
+  children,
+}: {
+  /** Item name for accessible labels. */
+  label: string;
+  title: ReactNode;
+  onTitleClick?: () => void;
+  titleHint?: string;
+  meta?: ReactNode;
+  tiny?: boolean;
+  /** The item's icons, centred under the title. */
+  children?: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const rootRef = useRef<HTMLSpanElement>(null);
+  const panelRef = useRef<HTMLSpanElement>(null);
+  const instanceId = useId().replace(/[^a-zA-Z0-9]/g, "");
+  const panelW = tiny ? 172 : 212;
+
+  useEffect(() => {
+    const onTab = (e: Event) => {
+      const key = (e as CustomEvent<string>).detail;
+      if (typeof key === "string" && key !== instanceId) setOpen(false);
+    };
+    const onPickup = () => setOpen(false);
+    window.addEventListener(TILE_TAB_EVENT, onTab);
+    window.addEventListener(TILE_PICKED_UP_EVENT, onPickup);
+    return () => {
+      window.removeEventListener(TILE_TAB_EVENT, onTab);
+      window.removeEventListener(TILE_PICKED_UP_EVENT, onPickup);
+    };
+  }, [instanceId]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement;
+      if (
+        rootRef.current &&
+        !rootRef.current.contains(target) &&
+        !panelRef.current?.contains(target)
+      ) {
+        setOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    // The panel is portalled fixed under the tab; scrolling
+    // would leave it hanging over the wrong cell, so retract.
+    const onScroll = () => setOpen(false);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onScroll);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, [open]);
+
+  // The panel expands downward from the tab as a fixed portal,
+  // so a cloth's overflow never clips it and it can overlay
+  // neighbouring cells. Keep it on screen: shift inward at the
+  // edges, and flip above the tab only when there is no room
+  // below.
+  useLayoutEffect(() => {
+    if (!open || !rootRef.current) {
+      setPos(null);
+      return;
+    }
+    const rect = rootRef.current.getBoundingClientRect();
+    const width = Math.min(panelW, window.innerWidth - 16);
+    const left = Math.min(
+      Math.max(8, rect.left + rect.width / 2 - width / 2),
+      window.innerWidth - width - 8,
+    );
+    const panelH = panelRef.current?.offsetHeight ?? 150;
+    const top =
+      rect.bottom + panelH > window.innerHeight - 8 &&
+      rect.top - panelH > 8
+        ? rect.top - panelH
+        : rect.bottom;
+    setPos((prev) =>
+      prev && prev.left === left && prev.top === top ? prev : { left, top },
+    );
+  }, [open, panelW]);
+
+  const titleCls =
+    "font-display block w-full cursor-grab px-1 py-0.5 text-center text-[13px] font-bold leading-tight text-[var(--text)] active:cursor-grabbing";
+  return (
+    <span
+      ref={rootRef}
+      className="absolute left-1/2 top-0 z-40 flex -translate-x-1/2 flex-col items-center"
+    >
+      <button
+        type="button"
+        data-no-longpress
+        aria-expanded={open}
+        aria-label={
+          open
+            ? `Hide title and actions for ${label}`
+            : `Show title and actions for ${label}`
+        }
+        title={open ? "Hide title and actions" : "Title and actions"}
+        className="grid place-items-center rounded-b-[10px] border border-t-0 border-[var(--border)] bg-[var(--raised)]/95 text-[var(--dim)] shadow-sm"
+        style={{
+          minHeight: 0,
+          minWidth: 0,
+          width: tiny ? 30 : 38,
+          height: tiny ? 15 : 18,
+        }}
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (!open) {
+            window.dispatchEvent(
+              new CustomEvent<string>(TILE_TAB_EVENT, { detail: instanceId }),
+            );
+          }
+          setOpen((v) => !v);
+        }}
+      >
+        <ChevronDown
+          size={tiny ? 12 : 14}
+          aria-hidden
+          className={`transition-transform duration-200 ${open ? "rotate-180" : ""}`}
+        />
+      </button>
+      {open &&
+        createPortal(
+        <span
+          ref={panelRef}
+          role="group"
+          aria-label={`${label} title and actions`}
+          className="tile-tab-expand fixed z-[90] flex flex-col items-center rounded-[12px] border border-[var(--border)] bg-[var(--raised)] p-2 shadow-xl"
+          style={{
+            width: panelW,
+            maxWidth: "calc(100vw - 16px)",
+            left: pos?.left ?? -9999,
+            top: pos?.top ?? -9999,
+            visibility: pos ? "visible" : "hidden",
+          }}
+          onPointerDown={(e) => {
+            // The title is the long-press handle: its press must
+            // bubble to the grid/miniature gesture. Everything
+            // else in the panel is just taps.
+            if (!(e.target as HTMLElement).closest("[data-tile-title]")) {
+              e.stopPropagation();
+            }
+          }}
+          onClickCapture={(e) => {
+            const target = e.target as HTMLElement;
+            if (
+              target.closest("button") &&
+              !target.closest("[data-tile-title]")
+            ) {
+              window.setTimeout(() => setOpen(false), 0);
+            }
+          }}
+        >
+          {onTitleClick ? (
+            <button
+              type="button"
+              data-tile-title
+              aria-label={titleHint ?? `Open ${label}`}
+              title={
+                titleHint ??
+                `Tap to open · long-press to move or resize`
+              }
+              className={titleCls}
+              style={{ minHeight: 0 }}
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpen(false);
+                onTitleClick();
+              }}
+            >
+              {title}
+            </button>
+          ) : (
+            <span
+              data-tile-title
+              title="Long-press to move or resize"
+              className={titleCls}
+            >
+              {title}
+            </span>
+          )}
+          {meta}
+          {children && (
+            <span className="mt-1.5 flex items-center justify-center gap-1.5">
+              {children}
+            </span>
+          )}
+        </span>,
+        document.body,
+        )}
+    </span>
+  );
+}
+
+// ---------------------------------------------------------- cell bounce
+//
+// Cells bounce a little when resized or repositioned: a FLIP
+// glide from the old slot with a small overshoot past the new
+// one and a 2% scale settle, instead of teleporting or sliding
+// flat. Reduced motion lands instantly.
+
+export function bounceCell(el: HTMLElement, dx = 0, dy = 0): void {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  for (const a of el.getAnimations()) a.cancel();
+  el.animate(
+    [
+      { transform: `translate(${dx}px, ${dy}px) scale(1)` },
+      {
+        transform: `translate(${-dx * 0.07}px, ${-dy * 0.07}px) scale(1.02)`,
+        offset: 0.68,
+      },
+      { transform: "translate(0px, 0px) scale(0.995)", offset: 0.86 },
+      { transform: "translate(0px, 0px) scale(1)" },
+    ],
+    { duration: 340, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+  );
+}
+
+/** FLIP-bounce every cell in a container whose slot or size
+ *  changed under `key` (order + spans). A changed item set
+ *  (filter/search) or a reset (view switch) just re-baselines —
+ *  only repositioning/resizing the same cells bounces them. */
+export function useFlipBounce(
+  container: HTMLElement | null,
+  key: string,
+  selector: string,
+  resetKey: string,
+  animateSetChange = false,
+): void {
+  const prevRef = useRef(
+    new Map<string, { left: number; top: number; width: number; height: number }>(),
+  );
+  const prevKeyRef = useRef<string | null>(null);
+  const prevResetRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!container) return;
+    const els = Array.from(container.querySelectorAll<HTMLElement>(selector));
+    const next = new Map<
+      string,
+      { left: number; top: number; width: number; height: number }
+    >();
+    for (const el of els) {
+      const id = el.dataset.tileId ?? el.dataset.miniKey ?? "";
+      if (!id) continue;
+      next.set(id, {
+        left: el.offsetLeft,
+        top: el.offsetTop,
+        width: el.offsetWidth,
+        height: el.offsetHeight,
+      });
+    }
+    const sameSet =
+      prevRef.current.size === next.size &&
+      [...next.keys()].every((id) => prevRef.current.has(id));
+    const animate =
+      prevKeyRef.current !== null &&
+      prevKeyRef.current !== key &&
+      prevResetRef.current === resetKey &&
+      (sameSet || animateSetChange);
+    if (animate) {
+      let displaced = 0;
+      for (const el of els) {
+        const id = el.dataset.tileId ?? el.dataset.miniKey ?? "";
+        const prev = prevRef.current.get(id);
+        const pos = next.get(id);
+        if (!prev || !pos) continue;
+        const dx = prev.left - pos.left;
+        const dy = prev.top - pos.top;
+        const resized = prev.width !== pos.width || prev.height !== pos.height;
+        if (dx === 0 && dy === 0 && !resized) continue;
+        displaced += 1;
+        if (displaced > 16) break;
+        bounceCell(el, dx, dy);
+      }
+    }
+    prevRef.current = next;
+    prevKeyRef.current = key;
+    prevResetRef.current = resetKey;
+  }, [container, key, selector, resetKey, animateSetChange]);
+}
+
 // --------------------------------------------------------------- tile grid
 //
-// Natural long-press, no reorganise mode (2026-12-30): long-press
-// a tile (including its buttons — a quick tap still clicks them)
-// and it is held: the only border in the grid draws around that
-// cell, and that item's own drag-to-resize button (bottom-right,
-// sized to the item) plus move buttons appear on it alone. Drag
-// while holding to reorder, file into a cloth/tapestry, or drop
-// on the grid background to move out; releasing after a drag
+// Natural long-press, no reorganise mode (2026-12-30): threads
+// are the base — long-press anywhere on a thread and it is
+// held, bottom-right-corner long-press resizing in the same
+// gesture, the old way. Cloths/tapestries are the exception:
+// long-press the folder's title — its name label, or the title
+// in the panel its top-centre ∨ tab expands downward — to pick
+// it up (titleHandleOnly, per item). Either way the only
+// border in the grid draws around the held cell, and that
+// item's own drag-to-resize button (bottom-right, sized to the
+// item) plus move buttons appear on it alone. Drag while
+// holding to reorder, file into a cloth/tapestry, or drop on
+// the grid background to move out; releasing after a drag
 // drops it and lets go. Releasing after a still long-press
 // leaves it held so the resize button can be grabbed next;
 // tapping anywhere else (or Escape) lets go. Nothing is added
 // above the grid — no information module, no Done button — so
-// the grid never shifts under the finger. Long-pressing the
-// bottom-right corner resizes in the same gesture. Cells are
-// borderless and flush (gap 0); the held cell's outline is the
-// only border drawn.
+// the grid never shifts under the finger. Cells have slight
+// rounded corners and minimal padding (3px gaps); the held
+// cell's outline is the only border drawn, and cells bounce a
+// little when resized or repositioned (useFlipBounce).
 //
 // Gesture engine notes (why the first version failed on the moto):
 // - The old handler ignored presses starting on buttons, which is most of
@@ -564,6 +892,7 @@ export function TileGrid<T extends TileItem>({
   externalDrop,
   units = 2,
   animateLayout = false,
+  titleHandleOnly = false,
 }: {
   items: T[];
   view: ViewMode;
@@ -587,6 +916,12 @@ export function TileGrid<T extends TileItem>({
   rowWidthOf?: (item: T) => number;
   onRowWidth?: (item: T, pct: number) => void;
   itemLabel?: (item: T) => string;
+  /** Pickup only by long-pressing the item's title (name label
+   *  or tab-panel title) — cloths/tapestries in the chats
+   *  grid/list, passed per item; threads long-press anywhere.
+   *  Once held, the whole cell drags and its resize button
+   *  resizes. */
+  titleHandleOnly?: boolean | ((item: T) => boolean);
   /** An extract-out drag from a nested miniature is inserting a
    *  preview slot into this grid: animate tiles gliding to make
    *  room for it (FLIP), same as during this grid's own drags. */
@@ -623,7 +958,7 @@ export function TileGrid<T extends TileItem>({
   const dropTargetRef = useRef<HTMLElement | null>(null);
   const dropBlockedRef = useRef(false);
   const tileElsRef = useRef(new Map<number, HTMLElement>());
-  const prevTilePosRef = useRef(new Map<number, { left: number; top: number }>());
+  const [containerEl, setContainerEl] = useState<HTMLDivElement | null>(null);
   const instanceId = useId().replace(/[^a-zA-Z0-9]/g, "");
 
   const containerRef = useRef<HTMLDivElement>(null);
@@ -721,42 +1056,33 @@ export function TileGrid<T extends TileItem>({
     return result;
   })();
 
-  // FLIP: while a drag (this grid's own, or an extract-out
-  // preview inserting into it) rearranges tiles, glide each
-  // displaced tile from its old slot to its new one instead of
-  // teleporting — the grid visibly makes room for the dragged
-  // item. Positions are container-relative offsets, so page
-  // scroll never counts as movement.
+  const sizeOf = useCallback(
+    (item: T): { w: number; h: number } => {
+      if (resizeView && resizeView.id === item.id) return { w: resizeView.w, h: resizeView.h };
+      return pendingSizes[item.id] ?? { w: item.w, h: item.h };
+    },
+    [resizeView, pendingSizes],
+  );
+
+  const pctOf = useCallback(
+    (item: T): number => {
+      if (previewRowWidth && previewRowWidth.id === item.id) return previewRowWidth.pct;
+      return pendingRowWidths[item.id] ?? (rowWidthOf ? rowWidthOf(item) : 100);
+    },
+    [previewRowWidth, pendingRowWidths, rowWidthOf],
+  );
+
+  // Cells bounce a little when resized or repositioned: any
+  // same-set order/span/row-width change FLIP-glides displaced
+  // cells with a small overshoot (dragging, extract-out preview
+  // slots, move buttons, resize steps, keyboard resize alike).
   const layoutKey = ordered
-    .map((i) => `${i.id}:${i.w}x${i.h}`)
+    .map((i) => {
+      const size = sizeOf(i);
+      return `${i.id}:${size.w}x${size.h}:${view === "list" && onRowWidth ? pctOf(i) : ""}`;
+    })
     .join(",");
-  useLayoutEffect(() => {
-    const animate =
-      (dragView !== null || animateLayout) &&
-      !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const next = new Map<number, { left: number; top: number }>();
-    for (const [id, el] of tileElsRef.current) {
-      const pos = { left: el.offsetLeft, top: el.offsetTop };
-      next.set(id, pos);
-      const prev = prevTilePosRef.current.get(id);
-      if (!animate || !prev) continue;
-      const dx = prev.left - pos.left;
-      const dy = prev.top - pos.top;
-      if (dx === 0 && dy === 0) continue;
-      for (const a of el.getAnimations()) a.cancel();
-      el.animate(
-        [
-          { transform: `translate(${dx}px, ${dy}px)` },
-          { transform: "translate(0px, 0px)" },
-        ],
-        { duration: 190, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
-      );
-    }
-    prevTilePosRef.current = next;
-    // layoutKey captures order+spans; dragView/animateLayout gate
-    // whether this change glides or lands instantly.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layoutKey, view]);
+  useFlipBounce(containerEl, layoutKey, "[data-tile-id]", view, animateLayout);
 
   // Server order caught up with our optimistic order: drop the override.
   useEffect(() => {
@@ -781,14 +1107,6 @@ export function TileGrid<T extends TileItem>({
     });
   }, [items]);
 
-  const sizeOf = useCallback(
-    (item: T): { w: number; h: number } => {
-      if (resizeView && resizeView.id === item.id) return { w: resizeView.w, h: resizeView.h };
-      return pendingSizes[item.id] ?? { w: item.w, h: item.h };
-    },
-    [resizeView, pendingSizes],
-  );
-
   // Server row width caught up: drop optimistic overrides.
   useEffect(() => {
     if (!rowWidthOf) return;
@@ -804,14 +1122,6 @@ export function TileGrid<T extends TileItem>({
       return changed ? next : prev;
     });
   }, [items, rowWidthOf]);
-
-  const pctOf = useCallback(
-    (item: T): number => {
-      if (previewRowWidth && previewRowWidth.id === item.id) return previewRowWidth.pct;
-      return pendingRowWidths[item.id] ?? (rowWidthOf ? rowWidthOf(item) : 100);
-    },
-    [previewRowWidth, pendingRowWidths, rowWidthOf],
-  );
 
   const commitRowWidth = useCallback((item: T, pct: number) => {
     setPendingRowWidths((prev) => ({ ...prev, [item.id]: pct }));
@@ -891,6 +1201,7 @@ export function TileGrid<T extends TileItem>({
         press.timer = null;
       }
       hold(press.id);
+      announceTilePickedUp();
       suppressClickUntilRef.current = Date.now() + 600;
       document.addEventListener("touchmove", blockScroll, { passive: false });
       if (navigator.vibrate) navigator.vibrate(15);
@@ -951,7 +1262,12 @@ export function TileGrid<T extends TileItem>({
         }
         // A drag that actually travelled ends the hold on drop;
         // a still long-press stays held for its resize button.
-        if (press.travelled > 12) hold(null);
+        // The landed cell bounces a little as it settles.
+        if (press.travelled > 12) {
+          hold(null);
+          const el = tileElsRef.current.get(press.id);
+          if (el) window.requestAnimationFrame(() => bounceCell(el));
+        }
       } else {
         setResizeView((current) => {
           if (commit && current && (current.w !== press.startW || current.h !== press.startH)) {
@@ -1120,25 +1436,52 @@ export function TileGrid<T extends TileItem>({
     if (!arrange) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     if (pressRef.current) return;
-    // A tile press is the tile's gesture; don't let an enclosing
-    // long-press module wrapper arm its own drag from the same press.
-    e.stopPropagation();
     const el = opts?.tileEl ?? (e.currentTarget as HTMLElement);
     const rect = el.getBoundingClientRect();
     const size = sizeOf(item);
     // Resize starts from the bottom-right handle only: grabbing the
-    // held item's visible handle, or long-pressing that corner
-    // (which is where the handle appears once held).
+    // held item's visible handle, or (outside title-handle grids)
+    // long-pressing that corner, where the handle appears once held.
     const onHandle = Boolean(
       opts?.forceResize ||
         (e.target as HTMLElement).closest("[data-resize-handle]"),
     );
+    // Cloths/tapestries: pickup is by the title alone —
+    // long-press the folder name or the tab panel's title to
+    // move/resize; presses elsewhere on the border just
+    // tap/scroll (its contents are their own items). Threads
+    // are the base: long-press anywhere on the thread picks it
+    // up, buttons included (a tap still clicks them). Once
+    // held, the whole cell drags either way.
+    const titleOnly =
+      typeof titleHandleOnly === "function"
+        ? titleHandleOnly(item)
+        : Boolean(titleHandleOnly);
+    if (
+      titleOnly &&
+      heldRef.current !== item.id &&
+      !onHandle &&
+      !(e.target as HTMLElement).closest("[data-tile-title]")
+    ) {
+      return;
+    }
+    // A tile press is the tile's gesture; don't let an enclosing
+    // long-press module wrapper arm its own drag from the same press.
+    e.stopPropagation();
     const inCorner =
       e.clientX >= rect.right - HANDLE_ZONE &&
       e.clientY >= rect.bottom - HANDLE_ZONE;
     const rowWidthList = view === "list" && Boolean(onRowWidth);
+    // Corner long-press resizes in one gesture (the old way),
+    // except on a thread's persistent buttons — long-pressing
+    // those drags the thread like anywhere else on it.
+    const onTileButton = Boolean(
+      (e.target as HTMLElement).closest("[data-tile-button]"),
+    );
     const mode: PressState["mode"] =
-      onHandle || (inCorner && !rowWidthList) ? "resize" : "drag";
+      onHandle || (inCorner && !rowWidthList && !titleOnly && !onTileButton)
+        ? "resize"
+        : "drag";
 
     const container = containerRef.current;
     // Half-unit pixel sizes (double-resolution resize steps).
@@ -1146,7 +1489,7 @@ export function TileGrid<T extends TileItem>({
     let cellH = view === "grid" ? 66 : 28;
     if (container && view === "grid") {
       const cols = getComputedStyle(container).gridTemplateColumns.split(" ").length;
-      cellW = container.clientWidth / Math.max(1, cols);
+      cellW = (container.clientWidth - (cols - 1) * 3) / Math.max(1, cols) + 3;
     } else if (container) {
       cellW = container.clientWidth / 4;
     }
@@ -1188,14 +1531,17 @@ export function TileGrid<T extends TileItem>({
   return (
     <div className="relative [container-type:inline-size]">
       <div
-        ref={containerRef}
+        ref={(el) => {
+          containerRef.current = el;
+          setContainerEl(el);
+        }}
         data-grid-root
         className={
           view === "grid"
             ? units === 3
-              ? "relative grid grid-flow-row-dense grid-cols-6 gap-0 [grid-auto-rows:calc(100cqw/6)] sm:grid-cols-8 sm:[grid-auto-rows:calc(100cqw/8)] lg:grid-cols-10 lg:[grid-auto-rows:calc(100cqw/10)]"
-              : "relative grid grid-flow-row-dense grid-cols-4 gap-0 [grid-auto-rows:calc(100cqw/4)] sm:grid-cols-6 sm:[grid-auto-rows:calc(100cqw/6)] lg:grid-cols-8 lg:[grid-auto-rows:calc(100cqw/8)]"
-            : "relative flex flex-col gap-0"
+              ? "relative grid grid-flow-row-dense grid-cols-6 gap-[3px] [grid-auto-rows:calc((100cqw-15px)/6)] sm:grid-cols-8 sm:[grid-auto-rows:calc((100cqw-21px)/8)] lg:grid-cols-10 lg:[grid-auto-rows:calc((100cqw-27px)/10)]"
+              : "relative grid grid-flow-row-dense grid-cols-4 gap-[3px] [grid-auto-rows:calc((100cqw-9px)/4)] sm:grid-cols-6 sm:[grid-auto-rows:calc((100cqw-15px)/6)] lg:grid-cols-8 lg:[grid-auto-rows:calc((100cqw-21px)/8)]"
+            : "relative flex flex-col gap-[3px]"
         }
         role="list"
         aria-label={label}
@@ -1221,7 +1567,7 @@ export function TileGrid<T extends TileItem>({
               data-tile-id={item.id}
               {...(isHeld ? { "data-held": true } : {})}
               {...(rowPct !== null ? { "data-resizable-row": true } : {})}
-              className={`tile-press relative select-none ${
+              className={`tile-press relative select-none rounded-[10px] ${
                 view === "grid" ? `${(units === 3 ? COL_SPAN_3 : COL_SPAN)[Math.round(w * 2)] ?? "col-span-2"} ${ROW_SPAN[Math.round(h * 2)] ?? "row-span-2"}` : ""
               } ${isHeld ? "tile-selected z-10" : ""} ${isDragged ? "opacity-35 saturate-50" : ""}`}
               style={
@@ -1286,7 +1632,7 @@ export function TileGrid<T extends TileItem>({
                     data-move-button
                     aria-label={`Move ${name} earlier`}
                     title="Move earlier"
-                    className="grid place-items-center bg-[var(--text)] text-[var(--bg)] shadow"
+                    className="grid place-items-center bg-[var(--text)] text-[var(--bg)] shadow first:rounded-bl-[10px]"
                     style={{ minHeight: 0, width: handlePx - 6, height: handlePx - 6 }}
                     onClick={(e) => {
                       e.preventDefault();
@@ -1301,7 +1647,7 @@ export function TileGrid<T extends TileItem>({
                     data-move-button
                     aria-label={`Move ${name} later`}
                     title="Move later"
-                    className="grid place-items-center bg-[var(--text)] text-[var(--bg)] shadow"
+                    className="grid place-items-center bg-[var(--text)] text-[var(--bg)] shadow first:rounded-bl-[10px]"
                     style={{ minHeight: 0, width: handlePx - 6, height: handlePx - 6 }}
                     onClick={(e) => {
                       e.preventDefault();
@@ -1319,7 +1665,7 @@ export function TileGrid<T extends TileItem>({
                   data-resize-handle
                   aria-label={`Resize ${name}, currently ${w} by ${h}. Drag to resize, or focus and use arrow keys. Shift plus left or right arrow moves it.`}
                   title="Drag to resize"
-                  className={`absolute bottom-0 right-0 z-20 flex cursor-nwse-resize touch-none items-end justify-end p-1.5 shadow ${
+                  className={`absolute bottom-0 right-0 z-20 flex cursor-nwse-resize touch-none items-end justify-end rounded-br-[10px] rounded-tl-[10px] p-1.5 shadow ${
                     isResizing
                       ? "bg-[var(--text)] text-[var(--bg)]"
                       : "bg-[var(--accent)] text-[var(--on-accent)]"
@@ -1370,7 +1716,11 @@ export function TileGrid<T extends TileItem>({
               {(isHeld || isResizing) && !isDragged && (
                 <span
                   aria-hidden
-                  className="font-mono2 pointer-events-none absolute left-1/2 top-1 z-20 -translate-x-1/2 rounded-full bg-[var(--text)] px-2 py-0.5 text-[11px] font-bold text-[var(--bg)] shadow"
+                  className={`font-mono2 pointer-events-none absolute bottom-1 z-20 rounded-full bg-[var(--text)] px-2 py-0.5 text-[11px] font-bold text-[var(--bg)] shadow ${
+                    h < 1
+                      ? "right-10"
+                      : "left-1/2 -translate-x-1/2"
+                  }`}
                 >
                   {w}×{h}
                 </span>
@@ -1382,7 +1732,7 @@ export function TileGrid<T extends TileItem>({
         {dragView && dragItem && (
           <div
             aria-hidden
-            className="pointer-events-none absolute z-30 rotate-1 overflow-hidden opacity-95 shadow-2xl outline-2 outline-[var(--accent)] [will-change:left,top]"
+            className="pointer-events-none absolute z-30 rotate-1 overflow-hidden rounded-[12px] opacity-95 shadow-2xl outline-2 outline-[var(--accent)] [will-change:left,top]"
             style={{
               left: dragView.x,
               top: dragView.y,
@@ -1434,37 +1784,57 @@ export function launchState(node: Node): "pending" | "surfaced" | "failed" | "" 
   return state === "pending" || state === "surfaced" || state === "failed" ? state : "";
 }
 
-export function TileButtons({ node, compact = false, tiny = false }: { node: Node; compact?: boolean; tiny?: boolean }) {
+export function TileButtons({
+  node,
+  compact = false,
+  tiny = false,
+  px,
+}: {
+  node: Node;
+  compact?: boolean;
+  tiny?: boolean;
+  /** Exact button size in px (thread faces scale their
+   *  persistent buttons down to fit small cells instead of
+   *  hiding one). */
+  px?: number;
+}) {
   const hub = useHub();
   const btn = `flex items-center justify-center rounded-full ${
-    compact ? "h-8 w-8" : "h-9 w-9"
+    px ? "" : compact ? "h-8 w-8" : "h-9 w-9"
   } bg-[var(--raised)]/90 text-[var(--text)] shadow-sm backdrop-blur`;
+  const btnStyle = px
+    ? { minHeight: 0, minWidth: 0, width: px, height: px }
+    : undefined;
   return (
     <span className="flex shrink-0 items-center gap-1">
       {!tiny && (
       <button
         type="button"
+        data-tile-button
         aria-label={`Details for ${nodeDisplayTitle(node)}`}
         className={btn}
+        style={btnStyle}
         onClick={(e) => {
           e.stopPropagation();
           hub.openNode(node);
         }}
       >
-        <Info size={compact ? 14 : 16} />
+        <Info size={px ? Math.round(px * 0.52) : compact ? 14 : 16} />
       </button>
       )}
       <button
         type="button"
+        data-tile-button
         aria-label={`Rename or edit ${node.kind === "chat" ? "thread " : ""}${nodeDisplayTitle(node)}`}
         title={`Rename or edit ${nodeDisplayTitle(node)}`}
         className={btn}
+        style={btnStyle}
         onClick={(e) => {
           e.stopPropagation();
           hub.editNode(node);
         }}
       >
-        <MoreHorizontal size={compact ? 16 : 18} />
+        <MoreHorizontal size={px ? Math.round(px * 0.58) : compact ? 16 : 18} />
       </button>
     </span>
   );
@@ -1478,14 +1848,14 @@ function IconBadge({ node, size }: { node: Node; size: number }) {
         src={iconImg}
         alt=""
         loading="lazy"
-        className="shrink-0 rounded-lg object-cover shadow"
+        className="shrink-0 rounded-[10px] object-cover shadow"
         style={{ width: size, height: size }}
       />
     );
   }
   return (
     <span
-      className="flex shrink-0 items-center justify-center rounded-lg bg-[var(--raised)] shadow"
+      className="flex shrink-0 items-center justify-center rounded-[10px] bg-[var(--raised)] shadow"
       style={{ width: size, height: size }}
       aria-hidden
     >
@@ -1556,12 +1926,12 @@ export function NodeTile({
       )}
       {loomTier && (
         <span style={{ color: "var(--accent)" }}>
-          🧶 {loomTierLabel(loomTier).toLowerCase()} router
+          🧶 folder · routes automatically
           {loomTier === "omniloom"
-            ? " · routes everything"
+            ? " · every thread"
             : loomScope
-              ? ` · routes ${loomScope.name}`
-              : " · scope unpicked"}
+              ? ` · ${loomScope.name}`
+              : " · folder unpicked"}
         </span>
       )}
       {node.kind === "chat" && !loomTier && metaStr(node, "peer") && (
@@ -1630,7 +2000,11 @@ export function NodeTile({
     node.kind === "chat"
       ? `Open thread ${nodeDisplayTitle(node)}`
       : `Expand details for ${node.title}`;
-  const nameOnly = !shows.thumb && !shows.icon;
+  // Threads are the base: title, buttons and an icon stay
+  // persistently on the face (no ∨ tab, no name-only face),
+  // whatever display mode/size — they scale down instead.
+  const isThread = node.kind === "chat";
+  const nameOnly = !isThread && !shows.thumb && !shows.icon;
   const pinMark = isMainChat(node) ? (
     <MessageCircle size={13} className="shrink-0 text-[var(--accent)]" aria-hidden />
   ) : node.pinned ? (
@@ -1645,7 +2019,7 @@ export function NodeTile({
   if (view === "list") {
     return (
       <article
-        className={`flex h-full items-stretch overflow-hidden bg-[var(--surface)] ${tiny ? "gap-2 p-1.5" : "gap-3 p-2.5"} ${
+        className={`flex h-full items-stretch overflow-hidden rounded-[10px] bg-[var(--surface)] ${tiny ? "gap-2 p-1.5" : "gap-2.5 p-2"} ${
           node.archived ? "opacity-60 saturate-50" : ""
         }`}
       >
@@ -1661,9 +2035,9 @@ export function NodeTile({
                 src={thumb}
                 alt=""
                 loading="lazy"
-                className="h-14 w-20 rounded-lg object-cover"
+                className="h-14 w-20 rounded-[10px] object-cover"
               />
-              {shows.icon && (
+              {(shows.icon || isThread) && (
                 <span className="absolute -bottom-1.5 -right-1.5">
                   <IconBadge node={node} size={24} />
                 </span>
@@ -1675,7 +2049,15 @@ export function NodeTile({
           <span className={`min-w-0 ${nameOnly ? "" : "flex-1"}`}>
             <span className={`flex items-center gap-1.5 ${nameOnly ? "justify-center" : ""}`}>
               {pinMark}
-              <span className={`font-display truncate font-semibold text-[var(--text)] ${tiny ? "text-[13px]" : "text-[15px]"}`}>
+              <span
+                {...(isThread ? {} : { "data-tile-title": true })}
+                title={
+                  isThread
+                    ? "Long-press anywhere on the thread to move or resize"
+                    : "Long-press to move or resize"
+                }
+                className={`font-display truncate font-semibold text-[var(--text)] ${tiny ? "text-[13px]" : "text-[15px]"}`}
+              >
                 {nodeDisplayTitle(node)}
               </span>
               {archivedBadge}
@@ -1690,19 +2072,211 @@ export function NodeTile({
           </span>
         </button>
         <span className="flex items-center pr-1">
-          <TileButtons node={node} compact tiny={tiny} />
+          <TileButtons node={node} compact tiny={tiny && !isThread} />
         </span>
       </article>
     );
   }
 
-  // Grid cell (borderless, flush with its neighbours): the name
-  // is centred, unless an icon, image or thumbnail preview is
-  // enabled — then that sits centred and the name goes top-left.
-  const showBottom = (big || h >= 2) && (node.body || w >= 2 || progressBar);
+  // Grid cell: slight rounded corners, minimal padding.
+  // Threads (the base) keep the old way — title, buttons and
+  // an icon persistently on the face, long-press anywhere to
+  // move/resize, tap to open. Other nodes keep the clean face
+  // (thumbnail full-bleed, icon + centred name, or name alone)
+  // with the ∨ tab expanding title/icons downward; cloths and
+  // tapestries have that same tab on their border.
+  const statusDot =
+    node.kind === "chat" &&
+    (metaNum(node, "failedCount") > 0 || metaStr(node, "linkState") === "failed")
+      ? "var(--danger)"
+      : node.kind === "chat" &&
+          (metaNum(node, "queuedCount") > 0 ||
+            metaStr(node, "linkState") === "pending")
+        ? "var(--accent)"
+        : null;
+  const faceLabel = (
+    <span
+      data-tile-title
+      title="Long-press to move or resize"
+      className={`font-display flex max-w-full items-center justify-center gap-1 px-1 font-semibold leading-tight text-[var(--text)] ${
+        big ? "text-[15px]" : tiny ? "text-[10px]" : "text-[12px]"
+      }`}
+    >
+      {pinMark}
+      <span className={tiny ? "truncate" : "line-clamp-2"}>
+        {nodeDisplayTitle(node)}
+      </span>
+    </span>
+  );
+  const panelMeta = (
+    <span className="mt-1 flex w-full flex-col items-center gap-1">
+      {archivedBadge}
+      {node.body && (
+        <span className="line-clamp-3 text-center text-xs text-[var(--dim)]">
+          {node.body}
+        </span>
+      )}
+      <span className="[&>span]:justify-center">{metaLine}</span>
+      {progressBar && <span className="block w-full">{progressBar}</span>}
+      {node.kind === "connector" && (
+        <span
+          className="font-mono2 inline-flex items-center gap-1 text-[10px]"
+          style={{
+            color:
+              node.status === "connected"
+                ? "var(--teal)"
+                : node.status === "not-connected"
+                  ? "var(--danger)"
+                  : "var(--dim)",
+          }}
+        >
+          <span
+            className="inline-block h-1.5 w-1.5 rounded-full"
+            style={{ background: "currentColor" }}
+            aria-hidden
+          />
+          {status}
+          {metaStr(node, "statusAsOf") ? ` · ${metaStr(node, "statusAsOf")}` : ""}
+        </span>
+      )}
+    </span>
+  );
+
+  if (isThread) {
+    // Persistent title + buttons + icon at every size: they
+    // scale down (quarter cell included) rather than hiding
+    // behind a tab. Buttons overlay the face as siblings of
+    // the open button, so long-pressing them drags the thread
+    // like anywhere else; tapping them still clicks.
+    const shortRow = h < 1 && w >= 1;
+    const btnPx = tiny ? 20 : shortRow ? 24 : 28;
+    const threadTitle = (
+      <span
+        title="Long-press anywhere on the thread to move or resize"
+        className={`font-display flex max-w-full items-center gap-1 font-semibold leading-tight text-[var(--text)] ${
+          shortRow ? "justify-start text-left" : "justify-center text-center"
+        } ${big ? "text-[15px]" : tiny ? "text-[10px]" : "text-[12px]"}`}
+      >
+        {pinMark}
+        <span className={tiny && !shortRow ? "truncate" : "line-clamp-2"}>
+          {nodeDisplayTitle(node)}
+        </span>
+      </span>
+    );
+    const threadButtons = (
+      <span
+        className={
+          shortRow
+            ? "absolute right-1 top-1/2 z-10 -translate-y-1/2"
+            : "absolute bottom-1 left-1/2 z-10 -translate-x-1/2"
+        }
+      >
+        <TileButtons node={node} px={btnPx} />
+      </span>
+    );
+    const threadStatusDot = statusDot && (
+      <span
+        aria-hidden
+        title={
+          metaNum(node, "failedCount") > 0
+            ? `${metaNum(node, "failedCount")} failed — Retry in thread`
+            : "Awaiting delivery"
+        }
+        className="absolute right-1.5 top-1.5 z-10 h-2 w-2 rounded-full shadow"
+        style={{ background: statusDot }}
+      />
+    );
+    return (
+      <article
+        className={`relative h-full rounded-[10px] bg-[var(--surface)] ${
+          node.archived ? "opacity-60 saturate-50" : ""
+        }`}
+      >
+        {shows.thumb && thumb ? (
+          <button
+            type="button"
+            aria-label={openLabel}
+            className="absolute inset-0 block overflow-hidden rounded-[10px]"
+            onClick={open}
+          >
+            <img
+              src={thumb}
+              alt=""
+              loading="lazy"
+              className="absolute inset-0 h-full w-full object-cover object-center"
+            />
+            <span className="absolute left-1.5 top-1.5">
+              <IconBadge node={node} size={big ? 32 : tiny ? 20 : 24} />
+            </span>
+            <span
+              title="Long-press anywhere on the thread to move or resize"
+              className={`font-display absolute left-1/2 flex max-w-[calc(100%-0.75rem)] -translate-x-1/2 items-center gap-1 truncate rounded-full bg-black/45 px-2 py-0.5 font-semibold leading-tight text-white backdrop-blur ${
+                shortRow ? "bottom-1.5" : ""
+              } ${big ? "text-[14px]" : tiny ? "text-[10px]" : "text-[12px]"}`}
+              style={shortRow ? undefined : { bottom: btnPx + 8 }}
+            >
+              {pinMark}
+              <span className="truncate">{nodeDisplayTitle(node)}</span>
+            </span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            aria-label={openLabel}
+            className={`absolute inset-0 flex items-center justify-center overflow-hidden rounded-[10px] ${
+              shortRow
+                ? "flex-row gap-2 px-1.5 py-1 pr-[60px]"
+                : `flex-col px-1.5 pt-1 ${tiny ? "gap-0.5" : "gap-1"}`
+            }`}
+            onClick={open}
+            style={{
+              background: `linear-gradient(150deg, ${KIND_META[node.kind].color}26, transparent 65%)`,
+              ...(shortRow ? null : { paddingBottom: btnPx + 6 }),
+            }}
+          >
+            <IconBadge
+              node={node}
+              size={
+                shortRow
+                  ? 26
+                  : big
+                    ? 52
+                    : w >= 2 || h >= 2
+                      ? 44
+                      : tiny
+                        ? 18
+                        : 36
+              }
+            />
+            <span className={shortRow ? "min-w-0 flex-1" : "max-w-full"}>
+              {threadTitle}
+              {archivedBadge && !shortRow && (
+                <span className="mt-0.5 flex justify-center">
+                  {archivedBadge}
+                </span>
+              )}
+              {big && node.body && (
+                <span className="mt-1 line-clamp-2 block text-center text-xs text-[var(--dim)]">
+                  {node.body}
+                </span>
+              )}
+              {(big || (w >= 2 && h >= 1.5)) && (
+                <span className="mt-1 block [&>span]:justify-center">
+                  {metaLine}
+                </span>
+              )}
+            </span>
+          </button>
+        )}
+        {threadStatusDot}
+        {threadButtons}
+      </article>
+    );
+  }
+
   return (
     <article
-      className={`relative h-full overflow-hidden bg-[var(--surface)] ${
+      className={`relative h-full rounded-[10px] bg-[var(--surface)] ${
         node.archived ? "opacity-60 saturate-50" : ""
       }`}
     >
@@ -1710,7 +2284,7 @@ export function NodeTile({
         <button
           type="button"
           aria-label={openLabel}
-          className="absolute inset-0 block"
+          className="absolute inset-0 block overflow-hidden rounded-[10px]"
           onClick={open}
         >
           <img
@@ -1720,16 +2294,28 @@ export function NodeTile({
             className="absolute inset-0 h-full w-full object-cover object-center"
           />
           {shows.icon && (
-            <span className="absolute bottom-1.5 left-1.5">
-              <IconBadge node={node} size={big ? 36 : 28} />
+            <span className="absolute left-1.5 top-1.5">
+              <IconBadge node={node} size={big ? 32 : 24} />
             </span>
           )}
+          <span
+            data-tile-title
+            title="Long-press to move or resize"
+            className={`font-display absolute bottom-1.5 left-1/2 flex max-w-[calc(100%-0.75rem)] -translate-x-1/2 items-center gap-1 truncate rounded-full bg-black/45 px-2 py-0.5 font-semibold leading-tight text-white backdrop-blur ${
+              big ? "text-[14px]" : tiny ? "text-[10px]" : "text-[12px]"
+            }`}
+          >
+            {pinMark}
+            <span className="truncate">{nodeDisplayTitle(node)}</span>
+          </span>
         </button>
       ) : shows.icon ? (
         <button
           type="button"
           aria-label={openLabel}
-          className="absolute inset-0 grid place-items-center"
+          className={`absolute inset-0 flex items-center justify-center overflow-hidden rounded-[10px] px-1.5 pb-1.5 pt-5 ${
+            h < 1 ? "flex-row gap-2" : "flex-col gap-1"
+          }`}
           onClick={open}
           style={{
             background: `linear-gradient(150deg, ${KIND_META[node.kind].color}26, transparent 65%)`,
@@ -1737,91 +2323,59 @@ export function NodeTile({
         >
           <IconBadge
             node={node}
-            size={big ? 72 : w >= 2 || h >= 2 ? 56 : tiny ? 28 : 48}
+            size={
+              h < 1 ? 26 : big ? 64 : w >= 2 || h >= 2 ? 48 : tiny ? 24 : 40
+            }
           />
+          {faceLabel}
         </button>
       ) : (
         <button
           type="button"
           aria-label={openLabel}
-          className="absolute inset-0 grid place-items-center px-2 text-center"
+          className="absolute inset-0 flex flex-col items-center justify-center gap-1 overflow-hidden rounded-[10px] px-2 pb-1.5 pt-5 text-center"
           onClick={open}
           style={{
             background: `linear-gradient(150deg, ${KIND_META[node.kind].color}26, transparent 65%)`,
           }}
         >
-          <span className="flex max-w-full flex-col items-center gap-1">
-            <span className="flex max-w-full items-center justify-center gap-1">
-              {pinMark}
-              <span
-                className={`font-display font-semibold leading-tight text-[var(--text)] ${
-                  big ? "text-base" : tiny ? "truncate text-[11px]" : "line-clamp-2 text-[13px]"
-                }`}
-              >
-                {nodeDisplayTitle(node)}
-              </span>
-            </span>
-            {archivedBadge}
-          </span>
-        </button>
-      )}
-      {!nameOnly && (
-        <span
-          aria-hidden
-          className={`pointer-events-none absolute left-1.5 top-1.5 z-10 flex max-w-[calc(100%-0.75rem)] items-center gap-1 ${
-            shows.thumb && thumb
-              ? "rounded-full bg-black/40 px-2 py-0.5 text-white backdrop-blur"
-              : ""
-          }`}
-        >
-          {pinMark}
           <span
-            className={`font-display truncate font-semibold leading-tight ${
-              shows.thumb && thumb ? "text-white" : "text-[var(--text)]"
-            } ${big ? "text-base" : tiny ? "text-[11px]" : "text-[13px]"}`}
+            data-tile-title
+            title="Long-press to move or resize"
+            className={`font-display flex max-w-full items-center justify-center gap-1 font-semibold leading-tight text-[var(--text)] ${
+              big ? "text-base" : tiny ? "text-[11px]" : "text-[13px]"
+            }`}
           >
-            {nodeDisplayTitle(node)}
+            {pinMark}
+            <span className={tiny ? "truncate" : "line-clamp-3"}>
+              {nodeDisplayTitle(node)}
+            </span>
           </span>
           {archivedBadge}
-        </span>
+        </button>
       )}
-      <span className="absolute right-1.5 top-1.5 z-10">
+      {statusDot && (
+        <span
+          aria-hidden
+          title={
+            metaNum(node, "failedCount") > 0
+              ? `${metaNum(node, "failedCount")} failed — Retry in thread`
+              : "Awaiting delivery"
+          }
+          className="absolute right-1.5 top-1.5 z-10 h-2 w-2 rounded-full shadow"
+          style={{ background: statusDot }}
+        />
+      )}
+      <TileTab
+        label={nodeDisplayTitle(node)}
+        title={nodeDisplayTitle(node)}
+        onTitleClick={open}
+        titleHint={`${openLabel} · long-press to move or resize`}
+        meta={panelMeta}
+        tiny={tiny}
+      >
         <TileButtons node={node} compact tiny={tiny} />
-      </span>
-      {showBottom && (
-        <div className="pointer-events-none absolute inset-x-1.5 bottom-1.5 z-10 rounded-lg bg-[var(--surface)]/85 px-2 py-1 text-center backdrop-blur">
-          {!tiny && node.body && (
-            <p className={`text-xs text-[var(--dim)] ${big ? "line-clamp-3" : "line-clamp-2"}`}>
-              {node.body}
-            </p>
-          )}
-          {(w >= 2 || h >= 2) && (
-            <div className="[&>span]:justify-center">{metaLine}</div>
-          )}
-          {progressBar && <div className="mt-1">{progressBar}</div>}
-          {node.kind === "connector" && (
-            <span
-              className="font-mono2 mt-0.5 inline-flex items-center gap-1 text-[10px]"
-              style={{
-                color:
-                  node.status === "connected"
-                    ? "var(--teal)"
-                    : node.status === "not-connected"
-                      ? "var(--danger)"
-                      : "var(--dim)",
-              }}
-            >
-              <span
-                className="inline-block h-1.5 w-1.5 rounded-full"
-                style={{ background: "currentColor" }}
-                aria-hidden
-              />
-              {status}
-              {metaStr(node, "statusAsOf") ? ` · ${metaStr(node, "statusAsOf")}` : ""}
-            </span>
-          )}
-        </div>
-      )}
+      </TileTab>
     </article>
   );
 }

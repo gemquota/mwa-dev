@@ -4181,10 +4181,10 @@ async function fitClothBorder(ctx: Ctx, clothId: number): Promise<void> {
 }
 
 function routerTitle(tier: LoomTier, clothName?: string): string {
+  // A loom is its folder: the conversation is named for the
+  // cloth/tapestry, not for the routing machinery.
   if (tier === "omniloom") return "The Omniloom";
-  return tier === "superloom"
-    ? `Superloom · ${clothName ?? "tapestry"}`
-    : `Loom · ${clothName ?? "cloth"}`;
+  return `📁 ${clothName ?? (tier === "superloom" ? "tapestry" : "cloth")}`;
 }
 
 function refuseNyxRecipient(recipients: string[]) {
@@ -4833,7 +4833,7 @@ export const Actions = {
 
   sendMessage: defineAction({
     description:
-      "Sends a chat message — always to Dayne's full Muse agent (tools, memory, connectors, space editing); there is no fast/model mode and no send-mode toggle. Routing is automatic by thread: a local thread hands the conversation to the agent, who replies in-thread via appendAgentReply; a thread linked to a real Muse chat, or a peer thread with another Muse, queues the message for the agent to deliver two-way (into the real chat / to the peer) and import any reply. Only Dayne (or Gem Quota, granted owner tasks) can invoke the agent this way.",
+      "Sends a chat message — always to Dayne's full Muse agent (tools, memory, connectors, space editing); there is no fast/model mode and no send-mode toggle. Routing is automatic by thread: a local thread hands the conversation to the agent, who replies in-thread via appendAgentReply; a thread linked to a real Muse chat, or a peer thread with another Muse, queues the message for the agent to deliver two-way (into the real chat / to the peer) and import any reply. A loom/folder thread (cloth, tapestry or Omniloom) routes automatically: the agent picks the relevant thread in the folder's scope, sends the message there verbatim via sendMessage, receipts it via recordLoomRoute, and confirms in the folder — or says plainly in the folder when nothing fits. Only Dayne (or Gem Quota, granted owner tasks) can invoke the agent this way.",
     request: z.object({
       nodeId: z.number().int(),
       text: z.string().trim().min(1).max(20000),
@@ -4868,7 +4868,8 @@ export const Actions = {
       // Linked/peer threads deliver through the agent bridge; a Court
       // thread is never delivered or synced out of this hub — the
       // agent just replies in-thread like a local chat.
-      const deliver = (link.linked || Boolean(link.peer)) && !link.court;
+      const deliver =
+        (link.linked || Boolean(link.peer)) && !link.court && !loomTierOf(thread);
       const [sent] = await db
         .insert(schema.messages)
         .values({
@@ -4940,15 +4941,106 @@ export const Actions = {
         .values({ nodeId: args.nodeId, role: "assistant", body: "", state: "pending" })
         .returning({ id: schema.messages.id });
       const messageId = pending?.id ?? 0;
+      const loomTier = loomTierOf(thread);
       await upsertWork(ctx, {
         nodeId: args.nodeId,
         title: args.text.slice(0, 90),
         status: "working",
-        detail: "Agent is on it — full Muse privileges, including edits.",
+        detail: loomTier
+          ? "Routing to the right thread in this folder…"
+          : "Agent is on it — full Muse privileges, including edits.",
         source: "agent",
         externalKey: `msg:${messageId}`,
       });
-      const task = [
+      // A loom is a folder you can talk to: the agent routes the
+      // message automatically to the relevant thread in scope,
+      // receipts it, and confirms in the folder. It does not
+      // answer the message in the folder itself.
+      let loomTask: string | null = null;
+      if (loomTier) {
+        const [clothRows, chatRows] = await Promise.all([
+          db.select().from(schema.cloths),
+          db.select().from(schema.nodes).where(eq(schema.nodes.kind, "chat")),
+        ]);
+        const scopeClothId = loomClothIdOf(thread);
+        const scopeCloth = clothRows.find((c) => c.id === scopeClothId);
+        const scope =
+          loomTier === "omniloom" || scopeClothId === null
+            ? null
+            : descendantClothIds(clothRows, scopeClothId);
+        const clothName = new Map(clothRows.map((c) => [c.id, c.name]));
+        const inScope = (n: NodeRow) => {
+          if (scope === null) return loomTier === "omniloom";
+          const cid = parseMeta(n.meta).clothId;
+          return typeof cid === "number" && scope.has(cid);
+        };
+        const scopeThreads = chatRows
+          .filter(
+            (n) =>
+              !n.archived &&
+              loomTierOf(n) === null &&
+              !isAgentCommunicaeNode(n) &&
+              !threadLink(n).court &&
+              inScope(n),
+          )
+          .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())
+          .slice(0, 80);
+        const delegates = chatRows.filter((n) => {
+          const t = loomTierOf(n);
+          if (t === null || t === "omniloom" || n.id === thread.id) return false;
+          const cid = loomClothIdOf(n);
+          return (
+            cid !== null &&
+            cid !== scopeClothId &&
+            (scope === null || scope.has(cid))
+          );
+        });
+        const folderName = scopeCloth
+          ? `the “${scopeCloth.name}” ${scopeCloth.kind} folder`
+          : "the Omniloom (the folder over everything)";
+        const threadLines =
+          scopeThreads.length > 0
+            ? scopeThreads
+                .map((n) => {
+                  const cid = parseMeta(n.meta).clothId;
+                  const where =
+                    typeof cid === "number" && clothName.has(cid)
+                      ? ` in folder “${clothName.get(cid)}”`
+                      : "";
+                  return `- node ${n.id}: “${n.title}”${where}; recipients ${recipientsOf(n).join(", ")}`;
+                })
+                .join("\n")
+            : "(no threads in scope)";
+        const delegateLines =
+          delegates.length > 0
+            ? delegates
+                .map(
+                  (n) =>
+                    `- node ${n.id}: folder “${clothName.get(loomClothIdOf(n) ?? -1) ?? n.title}” (delegate only if that folder is clearly a better home than any direct thread)`,
+                )
+                .join("\n")
+            : "(none)";
+        loomTask = [
+          `Dayne is talking to ${folderName} inside his "Mwa" hub Space (slug: mwa-dev), folder conversation node ${args.nodeId}. A loom is a folder you can talk to: your job is to route his latest message automatically to the relevant thread inside — not to answer it in the folder.`,
+          FULL_PRIVILEGE_INSTRUCTIONS,
+          `Latest message to route (verbatim): ${JSON.stringify(args.text)}`,
+          `Threads in scope (the only direct targets; never route outside this list, never to Court or Gang ↔ Nyx):\n${threadLines}`,
+          `Nested folders you may delegate to instead:\n${delegateLines}`,
+          [
+            `Routing rules:`,
+            `1. If the message is about the folder/routing/its contents itself (e.g. asking what is in here), answer it in the folder via appendAgentReply {"nodeId": ${args.nodeId}, "messageId": ${messageId}, "reply": "..."} and route nothing.`,
+            `2. Otherwise pick the single best-fitting thread above. You may inspect a candidate's recent history (getThread action) when the title alone is ambiguous. Prefer a direct thread; delegate to a nested folder only when it is clearly the better home.`,
+            `3. Send the message there exactly once by calling the sendMessage action with {"nodeId": <target node id>, "text": <Dayne's message verbatim>}. If the latest message starts with a "🧶 Delegated from" header, route only the part after the blank line, verbatim. That send delivers/acts in the target thread by its own routing.`,
+            `4. Only after that send succeeds, receipt it by calling recordLoomRoute with {"text": <the routed text>, "targetNodeId": <target node id>, "loomNodeId": ${args.nodeId}, "mode": "auto", "reason": "<one short reason>", "alreadyInLoom": true}.`,
+            `5. Then confirm in the folder via appendAgentReply {"nodeId": ${args.nodeId}, "messageId": ${messageId}, "reply": "🧶 Routed to \" <thread title> \" — <short reason>."}. Do not answer the message's content in the folder; the target thread handles it.`,
+            `6. If no thread in scope fits, or scope is empty, send nothing anywhere: appendAgentReply in the folder saying plainly that nothing in ${folderName} fits, naming the closest options, and ask where it should go (or whether to file/create a thread). Never force a message into the wrong thread, and never claim a route that did not happen.`,
+          ].join("\n"),
+          ``,
+          `Folder conversation so far:`,
+          transcript,
+        ].join("\n");
+      }
+      const task = loomTask ?? [
         `Dayne is chatting with you inside his "Mwa" hub Space (slug: mwa-dev), thread "${thread.title}" (node ${args.nodeId}). This is a real Muse chat with him, not a sandbox.`,
         FULL_PRIVILEGE_INSTRUCTIONS,
         `Act on his latest message: answer it, and if it asks for an edit, a build, a send or any other action, do that work now. When your reply is ready, save it by calling the appendAgentReply action of the muse space with arguments {"nodeId": ${args.nodeId}, "messageId": ${messageId}, "reply": "<your full reply text in Markdown>"}. That callback is how the reply reaches the thread; do not just answer in this task.`,
@@ -8562,7 +8654,7 @@ export const Actions = {
 
   ensureLoomThread: defineAction({
     description:
-      "Opens (or creates) a router chat: with clothId, that cloth's Loom or that tapestry's Superloom (dragging the loom onto a cloth/tapestry in the chats list/grid calls this); without, the Omniloom megarouter over every thread. One router per cloth/tapestry and one Omniloom — repeats open the existing router instead of making another.",
+      "Opens (or creates) the conversation for talking to a folder: with clothId, that cloth/tapestry folder (its loom); without, the Omniloom folder over every thread. Messages sent there route automatically to the relevant thread in scope. One folder conversation per cloth/tapestry and one Omniloom — repeats open the existing one instead of making another.",
     request: z.object({
       clothId: z.number().int().nullable().default(null),
     }),
@@ -8603,11 +8695,26 @@ export const Actions = {
           (n) => loomTierOf(n) !== null && loomClothIdOf(n) === args.clothId,
         );
         if (existing) {
+          const [clothRow] = await db
+            .select()
+            .from(schema.cloths)
+            .where(eq(schema.cloths.id, args.clothId))
+            .limit(1);
+          const title = clothRow
+            ? routerTitle(loomTierOf(existing) ?? "loom", clothRow.name)
+            : existing.title;
+          if (title !== existing.title) {
+            await db
+              .update(schema.nodes)
+              .set({ title })
+              .where(eq(schema.nodes.id, existing.id));
+            ctx.invalidateQueries();
+          }
           return {
             chatId: existing.id,
             created: false,
             tier: loomTierOf(existing) ?? "loom",
-            title: existing.title,
+            title,
           };
         }
       }
@@ -8647,14 +8754,14 @@ export const Actions = {
       if (!row) throw new Error("The router chat was not created.");
       const scope =
         tier === "omniloom"
-          ? "every thread in the hub — or delegate to a cloth's Loom or a tapestry's Superloom and let it weave from there"
+          ? "every thread in the hub, directly or through a folder inside"
           : tier === "superloom"
-            ? `the threads in the cloths nested in “${cloth?.name}” — weave directly into a thread, or delegate to a nested cloth's Loom / tapestry's Superloom and let it choose`
-            : `the threads in “${cloth?.name}” (nested cloths included) — weave directly into a thread, or delegate to a nested cloth's Loom`;
+            ? `the threads in the cloths nested in “${cloth?.name}”, or through a folder nested inside`
+            : `the threads in “${cloth?.name}” (nested cloths included), or through a folder nested inside`;
       await db.insert(schema.messages).values({
         nodeId: row.id,
         role: "system",
-        body: `${title}: write a message here and the hub suggests where it belongs among ${scope} — by title, recipient and cloth match, with the reasons shown. Confirm the suggestion, pick another target, or turn on auto-weave for strong matches. Every weave and delegation is receipted here; nothing is sent anywhere the receipt doesn't name.`,
+        body: `${title} — a folder you can talk to. Just write here: each message routes automatically among ${scope}, and the receipt lands here naming where it went. If nothing fits, it says so here instead of forcing it into the wrong thread.`,
       });
       ctx.invalidateQueries();
       return { chatId: row.id, created: true, tier, title };
@@ -8663,7 +8770,7 @@ export const Actions = {
 
   recordLoomRoute: defineAction({
     description:
-      "Receipts a router weave: appends the routed message and a routing receipt (target, suggested/auto/manual, match score and reasons) to the source router chat (loomNodeId; omitted = the Omniloom). The target may be a thread in the router's scope (direct weave) or a router below it (delegation: superloom/omniloom to a loom, omniloom to a superloom). Out-of-scope targets are refused. The message itself is sent into the target separately via sendMessage, so delivery routing stays the target's own.",
+      "Receipts a folder route: appends a routing receipt (target, suggested/auto/manual, match score and reasons) to the source folder conversation (loomNodeId; omitted = the Omniloom), plus a copy of the routed message unless alreadyInLoom (the message was sent in the folder itself, the automatic-routing path). The target may be a thread in the folder's scope or a folder nested below it (delegation). Out-of-scope targets are refused. The message itself is sent into the target separately via sendMessage, so delivery routing stays the target's own.",
     request: z.object({
       text: z.string().trim().min(1).max(20000),
       targetNodeId: z.number().int(),
@@ -8671,6 +8778,7 @@ export const Actions = {
       mode: z.enum(["suggested", "auto", "manual"]),
       score: z.number().min(0).max(1000).default(0),
       reason: z.string().trim().max(500).default(""),
+      alreadyInLoom: z.boolean().default(false),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -8724,16 +8832,20 @@ export const Actions = {
         throw new Error("The Omniloom delegates to looms and superlooms, not to itself.");
       }
       await db.insert(schema.messages).values([
+        ...(args.alreadyInLoom
+          ? []
+          : [
+              {
+                nodeId: loom.id,
+                role: "user" as const,
+                body: args.text,
+                payload: JSON.stringify({ origin: "loom", syncState: "local" }),
+              },
+            ]),
         {
           nodeId: loom.id,
-          role: "user",
-          body: args.text,
-          payload: JSON.stringify({ origin: "loom", syncState: "local" }),
-        },
-        {
-          nodeId: loom.id,
-          role: "system",
-          body: `${delegated ? "Delegated to" : "Woven into"} “${target.title}” (${args.mode}${args.score > 0 ? `, match ${Math.round(args.score)}` : ""})${args.reason ? ` — ${args.reason}` : ""}.`,
+          role: "system" as const,
+          body: `${delegated ? "Delegated to folder" : "Routed to"} “${target.title}” (${args.mode}${args.score > 0 ? `, match ${Math.round(args.score)}` : ""})${args.reason ? ` — ${args.reason}` : ""}.`,
         },
       ]);
       await db

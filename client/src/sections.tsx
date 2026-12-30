@@ -34,6 +34,7 @@ import {
   invalidateGated,
   chatSyncHeadline,
   isAgentCommunicaeChat,
+  loomTierOf,
   metaStr,
   sectionCounts,
   nodeDisplayTitle,
@@ -110,8 +111,13 @@ export function HomeSection() {
     active.filter((n) => n.pinned && !isAgentCommunicaeChat(n)),
     "manual",
   );
+  // Looms are folders, not threads: they never list here —
+  // talk to the folder in Threads instead.
   const recentChats = sortChats(
-    active.filter((n) => n.kind === "chat" && !isAgentCommunicaeChat(n)),
+    active.filter(
+      (n) =>
+        n.kind === "chat" && !isAgentCommunicaeChat(n) && !loomTierOf(n),
+    ),
     { mode: "opened", dir: "za" },
   ).slice(0, 4);
   // Stable order (manual sort, then id): server order is updatedAt

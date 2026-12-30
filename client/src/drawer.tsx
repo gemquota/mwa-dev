@@ -99,6 +99,7 @@ import {
   sectionCounts,
   ghostBtn,
   isAgentCommunicaeChat,
+  loomTierOf,
   metaStr,
   nodeDisplayTitle,
   playNode,
@@ -833,7 +834,11 @@ export function MainDrawer({
       kind === "chat" ? special.hiddenChatIds : special.hiddenSpaceIds,
     );
     const all = state.nodes.filter(
-      (n) => n.kind === kind && !isAgentCommunicaeChat(n),
+      (n) =>
+        n.kind === kind &&
+        !isAgentCommunicaeChat(n) &&
+        // Looms are folders in Threads, not drawer chats.
+        !(kind === "chat" && loomTierOf(n)),
     );
     const rank = new Map(order.map((id, i) => [id, i]));
     const sorted = [...all].sort(

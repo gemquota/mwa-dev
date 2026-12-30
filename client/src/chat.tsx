@@ -1344,10 +1344,13 @@ function ChatSidebar({
 // ------------------------------------------------------------ chat list
 
 // One chats list/grid: threads, cloths and tapestries are all
-// entries in it. Dragging the loom (or any router tile) onto a
-// cloth/tapestry makes/opens that group's router chat; tapping
-// it opens the Omniloom megarouter. Scoped looms and superlooms
-// list as the router chats they are.
+// entries in it. A cloth/tapestry is a folder you can talk
+// to: its loom conversation routes messages automatically to
+// the right thread inside, and looms never list as separate
+// chats (an orphaned loom whose folder was unpicked stays
+// listed so its receipts stay reachable). Dragging the 🧶
+// onto a folder talks to that folder; tapping it opens the
+// Omniloom, the folder over everything.
 //
 // One header row total (2026-12-30): [☰] Threads [🔍][⊟][🧶][↻][🤖][🐙][⋯]
 // in a 48px sticky row with 36px targets, replacing the global
@@ -1494,19 +1497,24 @@ function ChatList({
     (n) => n.kind === "chat" && !isAgentCommunicaeChat(n),
   );
   const q = filter.trim().toLowerCase();
+  const clothIds = new Set(hub.state.cloths.map((c) => c.id));
   const filtered = all.filter(
     (c) =>
       (archiveFilter === "all" || (archiveFilter === "archived" ? c.archived : !c.archived)) &&
-      // The Omniloom is the 🧶 icon above the grid, not a tile.
-      (archiveFilter === "archived" || loomTierOf(c) !== "omniloom") &&
+      // Looms are folders, not chats in the list: a scoped loom
+      // is reached by talking to its cloth/tapestry, the
+      // Omniloom by the 🧶 above the grid. Only an orphaned
+      // loom (folder unpicked) lists, so receipts stay reachable
+      // and it can be dragged onto a folder.
+      (!isLoomNode(c) ||
+        (loomTierOf(c) !== "omniloom" && !clothIds.has(loomClothIdOf(c)))) &&
       nodeDisplayTitle(c).toLowerCase().includes(q),
   );
-  // True nesting: a thread filed in a cloth, a router scoped to a
-  // cloth/tapestry, and a cloth nested inside another appear as
-  // miniatures inside their parent tile — not again as flat tiles.
-  // Pinned/Main threads stay in the pinned block regardless, and a
-  // search shows everything flat so anything is findable by name.
-  const clothIds = new Set(hub.state.cloths.map((c) => c.id));
+  // True nesting: a thread filed in a cloth and a cloth nested
+  // inside another appear as miniatures inside their parent
+  // tile — not again as flat tiles. Pinned/Main threads stay
+  // in the pinned block regardless, and a search shows
+  // everything flat so anything is findable by name.
   const nestedAway = (c: Node): boolean => {
     if (q || archiveFilter === "archived") return false;
     if (chatPinRank(c) < 2) return false;
@@ -2253,8 +2261,8 @@ function ChatList({
                 onChip={setChip}
                 label={
                   omni
-                    ? "Open the Omniloom megarouter"
-                    : "Open the Omniloom megarouter (creates it)"
+                    ? "Talk to the Omniloom — routes automatically across every folder"
+                    : "Talk to the Omniloom — routes automatically across every folder (creates it)"
                 }
               />
               <button
@@ -2583,57 +2591,59 @@ function ChatList({
       <Sheet title="About Threads" anchor={moreAnchor} onClose={() => setHelpOpen(false)}>
         <div className="flex flex-col gap-3 text-sm text-[var(--text)]">
           <p>
-            A cloth is just a border around its threads, and a tapestry
-            is a further (double) border around cloths — no header, no
-            fill. Threads default to square tiles, the current width
-            with the equivalent height, inside a cloth exactly as
-            outside it. An empty cloth or tapestry is one tile; filing
-            a thread in or nesting a cloth in grows the border to wrap
-            its contents (search still finds everything flat). Contents
-            follow the view — a list in list view, a grid in grid view.
+            A cloth is a folder you can talk to: just a rounded border
+            around its threads, a tapestry a further (double) border
+            around cloths — no header, no fill. Threads default to
+            square tiles, the current width with the equivalent
+            height, inside a cloth exactly as outside it. An empty
+            cloth or tapestry is one tile; filing a thread in or
+            nesting a cloth in grows the border to wrap its contents
+            (search still finds everything flat). Contents follow
+            the view — a list in list view, a grid in grid view.
           </p>
           <p>
-            The 🧶 loom sits on the border's top-left corner, with a
-            right arrow beside it: tap the arrow and a menu bar extends
-            out to the other icons (detail, full screen, thread dots,
-            ⋯ edit); tapping any icon retracts it. The expand icon
-            opens the cloth full screen, where ◀ ▶ cycle the cloths in
-            its tapestry and the back arrow returns to Threads. Tap the
-            🧶 in the header for the Omniloom; drag it onto any cloth or
-            tapestry to add its loom/superloom.
+            Cloths and tapestries have a little ∨ tab at the top
+            centre of their border: tap it and the folder's title
+            and icons expand downward (talk, detail, full screen,
+            thread dots, ⋯ edit); its name labels the bottom, its
+            🧶 sits on the top-left corner. Threads are the base
+            and stay the old way — no tab, their title, buttons
+            (details and ⋯) and an icon persistently on the face,
+            inside a cloth exactly as outside it. Slight rounded
+            corners, minimal padding, and cells bounce a little
+            when resized or repositioned.
           </p>
           <p>
-            When related side chats pile up, talk to the cloth's loom
-            instead of managing each thread: write there and it directs
-            each message to the relevant thread (or a nested cloth's
-            loom), with receipts. The ultimate condensed form: shrink
-            a cloth to a quarter grid cell (0.5×0.5) and it becomes
-            just its border with the loom centred, optionally ringed
-            by a little dot for each thread inside — tap a dot to open
-            that thread, the loom to talk to the group. Toggle the dots
-            from the corner menu or the cloth's ⋯ settings.
+            Looms are folders, not separate chats: talk to a cloth
+            or tapestry (its 🧶, its name, or the tab panel's talk
+            icon) and each message routes automatically to the
+            relevant thread inside, receipted in the folder. The
+            🧶 in the header is the Omniloom, the folder over
+            everything; drag it onto any folder to talk to that one
+            instead. The ultimate condensed form: shrink a cloth to
+            a quarter grid cell (0.5×0.5) and it becomes just its
+            border with the loom centred, optionally ringed by a
+            little dot for each thread inside — tap a dot to open
+            that thread, the loom or name to talk to the group.
           </p>
           <p>
-            Long-press anything to drag it — no reorganise mode, no
-            Done button: the held cell gets the accent outline (cloth
-            and tapestry borders are their own), and its resize button
-            appears at its bottom-right.
-            Drag a thread onto a cloth's centre to file it, a cloth
-            onto a cloth/tapestry's centre to nest it. Drag either
-            straight out of its parent to the place you want it —
-            the other tiles rearrange to make room and it lands
-            exactly there, not at the bottom; cloth edges slot in
-            beside instead of nesting. Release
-            after a still long-press and it stays held so you can
-            grab its resize button; tap anywhere else to let go.
-            The grid is 3 wide: 1 is one square tile and everything —
-            nested threads and cloths included, sitting flush with
-            no padding inside their border — resizes down to 0.5, a
-            quarter cell.
-            Names sit centred, unless an icon or thumbnail preview
-            is enabled, which centres instead with the name at the
-            top left. The ⋯ on any thread, cloth or tapestry
-            renames/edits it.
+            Long-press anywhere on a thread to move it (its
+            bottom-right corner long-presses into resize); for a
+            cloth or tapestry, long-press its title — the folder
+            name, or the title in its tab panel. No reorganise
+            mode, no Done button: the held cell gets the accent
+            outline and its resize button appears at its
+            bottom-right. Drag a thread onto a cloth's
+            centre to file it, a cloth onto a cloth/tapestry's
+            centre to nest it. Drag either straight out of its
+            parent to the place you want it — the other tiles
+            rearrange to make room and it lands exactly there, not
+            at the bottom; cloth edges slot in beside instead of
+            nesting. Release after a still long-press and it stays
+            held so you can grab its resize button; tap anywhere
+            else to let go. The grid is 3 wide: 1 is one square
+            tile and everything — nested threads and cloths
+            included — resizes down to 0.5, a quarter cell.
           </p>
           <p className="text-xs text-[var(--dim)]">
             Header: 🔍 searches threads, cloths and tapestries; ⊟ holds
@@ -2686,6 +2696,9 @@ function ChatList({
                   items={displayItems}
                   view={view}
                   units={3}
+                  // Arrow tabs + title pickup are for cloths/
+                  // tapestries; threads long-press anywhere.
+                  titleHandleOnly={(t) => t.kind === "cloth"}
                   arrange={!extract}
                   animateLayout={Boolean(extract)}
                   arrangeSignal={arrangeSignal}
@@ -2879,7 +2892,7 @@ function ChatList({
                       <div
                         aria-hidden
                         data-extract-preview
-                        className="flex h-full w-full flex-col items-center justify-center overflow-hidden text-center outline-2 outline-dashed outline-[var(--accent)] [outline-offset:-2px]"
+                        className="flex h-full w-full flex-col items-center justify-center overflow-hidden rounded-[12px] text-center outline-2 outline-dashed outline-[var(--accent)] [outline-offset:-2px]"
                         style={{
                           background:
                             t.kind === "cloth" ? "transparent" : "var(--raised)",
@@ -2955,7 +2968,7 @@ function ChatList({
                 <div
                   ref={extractCloneRef}
                   aria-hidden
-                  className="pointer-events-none fixed z-50 flex flex-col items-center justify-center overflow-hidden text-center shadow-2xl outline-2 outline-[var(--accent)] [will-change:left,top,width,height]"
+                  className="pointer-events-none fixed z-50 flex flex-col items-center justify-center overflow-hidden rounded-[12px] text-center shadow-2xl outline-2 outline-[var(--accent)] [will-change:left,top,width,height]"
                   style={(() => {
                     const snap = extractSnapRef.current;
                     const preview = snap.previewItem;
@@ -3887,11 +3900,6 @@ function Conversation({
           toggle={false}
           className="flex flex-col gap-3"
           modules={[
-            node && isLoomNode(node) && {
-              id: "loom",
-              label: `${loomTierLabel(loomTierOf(node) ?? "omniloom")} router`,
-              node: <LoomPanel node={node} onWoven={invalidateThread} />,
-            },
             node && !agentChat && !mainChat && !isLoomNode(node) && {
               id: "recipients",
               label: "Recipients",
@@ -3967,6 +3975,16 @@ function Conversation({
         })}
         </div>
               ),
+            },
+            // Folder panel sits under the messages, just above
+            // the composer: opening a folder lands scrolled to
+            // the latest receipt, with "talk here, routes
+            // automatically" in view instead of scrolled away
+            // above the history.
+            node && isLoomNode(node) && {
+              id: "loom",
+              label: `📁 Folder · ${loomTierLabel(loomTierOf(node) ?? "omniloom")}`,
+              node: <LoomPanel node={node} onWoven={invalidateThread} />,
             },
           ]}
         />
@@ -4090,7 +4108,7 @@ function Conversation({
           <textarea
             {...FIELDS.sendMessage.text}
             aria-label="Message Muse"
-            placeholder={node && isLoomNode(node) ? "Or just talk to Gang about the weaving…" : peer ? `Message ${peerLabel}…` : mainChat ? "Message Gang — queues in the work queue…" : linked ? "Message into the real chat…" : "Ask your agent — edits, builds, anything…"}
+            placeholder={node && isLoomNode(node) ? "Talk to this folder — auto-routes…" : peer ? `Message ${peerLabel}…` : mainChat ? "Message Gang — queues in the work queue…" : linked ? "Message into the real chat…" : "Ask your agent — edits, builds, anything…"}
             value={text}
             onChange={(e) => setText(e.target.value)}
             rows={2}

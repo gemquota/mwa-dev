@@ -1,30 +1,35 @@
-// Threading (2026-12-29, routers + border model 2026-12-30):
+// Threading (2026-12-29, folder/loom model 2026-12-30):
 // recipients on every thread, cloths & tapestries as entries in
-// the chats list/grid alongside threads, and router chats —
-// dragging the loom onto a cloth makes that cloth's Loom, onto a
-// tapestry its Superloom, and the unscoped megarouter is the
-// Omniloom. A superloom (or the Omniloom) may weave directly into
-// a thread in its scope or delegate to a router below it, at its
-// discretion: both kinds of target are suggested with reasons.
+// the chats list/grid alongside threads — folders you can talk
+// to. Talking to a folder routes each message automatically to
+// the relevant thread inside (or through a folder nested
+// inside); the Omniloom is the folder over everything.
 //
 // Border model: a cloth is just a border around its threads
 // (square 1x1 tiles by default), a tapestry a further border
-// around cloths. No header row, no tint — the loom icon sits on
-// the border's top-left corner with a right arrow beside it that
-// extends a menu bar out to the other icons and retracts after
-// a tap. An empty cloth/tapestry is one tile; filing/nesting
-// grows the border to wrap its contents. The ultimate condensed
-// form shrinks a cloth to a quarter grid cell (0.5x0.5): the loom
-// centred — talk to the router and it directs messages to the
-// relevant threads — optionally ringed by a little dot/icon per
-// thread inside. So related side chats stay manageable: one
-// quarter cell per group, one conversation with its loom.
+// around cloths — a folder you can talk to. No header row, no
+// tint: the loom icon sits on the border's top-left corner, a
+// little ∨ tab at the top centre expands the folder's title
+// and icons downward, and its name labels the bottom. Talking
+// to the folder (loom, name, or the panel's talk icon) opens
+// its one conversation; messages sent there route
+// automatically to the relevant thread inside, receipted in
+// the folder — looms never list as separate chats. Long-press
+// a folder's title to move or resize it; threads are the base
+// (no tab, persistent title/buttons/icon, long-press anywhere).
+// An empty cloth/tapestry
+// is one tile; filing/nesting grows the border to wrap its
+// contents. The ultimate condensed form shrinks a cloth to a
+// quarter grid cell (0.5x0.5): the loom centred, optionally
+// ringed by a little dot/icon per thread inside. So related
+// side chats stay manageable: one quarter cell per group, one
+// conversation with its folder.
 //
 // Honesty rules, same as the rest of the hub: adding a recipient
 // queues their joining thread-log for the agent to deliver — the UI
-// says queued until delivery confirms in-thread. A router suggests
-// a target with reasons; auto-weave only fires on a strong match
-// and every weave/delegation is receipted in the router thread.
+// says queued until delivery confirms in-thread. Automatic
+// routing receipts every route in the folder, and says plainly
+// there when nothing in scope fits instead of forcing a thread.
 
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useMutation } from "@tanstack/react-query";
@@ -33,8 +38,10 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleDot,
+  Info,
   Layers,
   Maximize2,
+  MessageCircle,
   MoreHorizontal,
   Plus,
   Scissors,
@@ -49,9 +56,12 @@ import { api } from "./api";
 const FIELDS = actionFields<typeof Actions>();
 import {
   HELD_ITEM_EVENT,
+  TileTab,
   ViewToggle,
   announceHeldItem,
+  announceTilePickedUp,
   startTargetDrag,
+  useFlipBounce,
   type DragChip,
   type ViewMode,
 } from "./tiles";
@@ -466,12 +476,12 @@ export function useOpenRouter() {
       hub.openChat(r.chatId);
       hub.notice(
         r.created
-          ? `${r.title} made — write there and it suggests where each message belongs.`
-          : `Opened ${r.title}.`,
+          ? `${r.title} made — talk to the folder and messages route automatically to the right thread.`
+          : `Opened ${r.title} — talk here, messages route automatically.`,
       );
     },
     onError: (e) =>
-      hub.notice(e instanceof Error ? e.message : "Couldn't open that router."),
+      hub.notice(e instanceof Error ? e.message : "Couldn't open that folder."),
   });
 }
 
@@ -959,6 +969,7 @@ function useLongPressDrag(
       // leaves it held to grab the button (same as the tile grid;
       // tapping elsewhere lets go, no Done module).
       onLongPress?.();
+      announceTilePickedUp();
       start(e, sourceEl);
     }, 360);
     window.addEventListener("pointermove", onMove);
@@ -1028,21 +1039,64 @@ export function LoomIconButton({
 }
 
 /**
- * The cloth/tapestry corner cluster (border model): the loom
- * icon on the border's top-left corner, a right arrow beside it,
- * and the name as a legend chip on the border. Tapping the arrow
- * extends a menu bar rightward out of it to the other icons
- * (detail, full screen, thread-dots toggle, ⋯ edit); tapping any
- * icon retracts the bar, as do the arrow again, Escape, or a tap
- * elsewhere. There is no header row — the border and its corner
- * are the whole chrome, so the threads fill the cloth.
+ * A cloth/tapestry folder's chrome: the loom icon on the
+ * border's top-left corner (tap to talk to the folder, drag
+ * onto another folder to add its loom), the little ∨ tab at
+ * the top centre expanding the folder's title and icons
+ * downward (talk, detail, full screen, thread dots, ⋯ edit),
+ * and the folder's name labelling it. Tapping the name or the
+ * panel title talks to the folder — messages route
+ * automatically to the right thread inside. Long-pressing
+ * the name/title picks the folder up to move or resize it.
+ * Threads are the base and keep the old way: no tab,
+ * title/buttons/icon persistently on the face, long-press
+ * anywhere on the thread to drag or resize it.
+ * No header row: the border and its contents are the face.
  */
-export function ClothCornerMenu({
+export function FolderLabel({
+  cloth,
+  compact = false,
+  at = "bottom",
+}: {
+  cloth: Cloth;
+  compact?: boolean;
+  at?: "bottom" | "top";
+}) {
+  const openRouter = useOpenRouter();
+  return (
+    <button
+      type="button"
+      data-tile-title
+      aria-label={`Talk to the ${cloth.name} folder — messages route automatically to the right thread inside`}
+      title={`Talk to ${cloth.name} · long-press the title to move or resize`}
+      className={`font-display absolute z-30 flex max-w-[calc(100%-0.5rem)] items-center gap-1 truncate rounded-full bg-[var(--surface)]/92 font-bold leading-tight text-[var(--text)] shadow-sm ${
+        compact ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-0.5 text-[11px]"
+      } ${
+        at === "bottom"
+          ? "bottom-1 left-1/2 -translate-x-1/2"
+          : "left-9 top-1"
+      }`}
+      style={{ minHeight: 0 }}
+      onClick={(e) => {
+        e.stopPropagation();
+        openRouter.mutate(cloth.id);
+      }}
+    >
+      <span aria-hidden>📁</span>
+      <span className="truncate">{cloth.name}</span>
+    </button>
+  );
+}
+
+export function ClothFolderChrome({
   cloth,
   router,
   loomSize = 28,
   compact = false,
   detailOpen = false,
+  labelAt = "bottom",
+  hideCornerLoom = false,
+  hideLabel = false,
   onChip,
   onOpenDetail,
   onOpenFullscreen,
@@ -1053,14 +1107,20 @@ export function ClothCornerMenu({
   loomSize?: number;
   compact?: boolean;
   detailOpen?: boolean;
+  labelAt?: "bottom" | "top";
+  /** Condensed quarter cell: the loom is centred instead. */
+  hideCornerLoom?: boolean;
+  /** Condensed quarter cell: no room for the name — the tab
+   *  expands it, and its panel title is the long-press handle. */
+  hideLabel?: boolean;
   onChip: (chip: DragChip | null) => void;
   onOpenDetail?: () => void;
   onOpenFullscreen?: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings?: () => void;
 }) {
   const hub = useHub();
-  const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
+  const openRouter = useOpenRouter();
+  const { direct, nestedThreads, children } = clothCounts(hub.state, cloth);
   const toggleDots = useMutation({
     mutationFn: (threadDots: boolean) =>
       api.updateCloth({ id: cloth.id, threadDots }),
@@ -1068,33 +1128,19 @@ export function ClothCornerMenu({
     onError: (e) =>
       hub.notice(e instanceof Error ? e.message : "That didn't work."),
   });
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as HTMLElement)) {
-        setOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
-  const iconBtn = compact ? 22 : 26;
-  const iconSize = compact ? 13 : 15;
+  const counts =
+    cloth.kind === "cloth"
+      ? `${direct.length} thread${direct.length === 1 ? "" : "s"} here${nestedThreads !== direct.length ? ` · ${nestedThreads} incl. nested` : ""}`
+      : `${nestedThreads} thread${nestedThreads === 1 ? "" : "s"} in its cloths${children.length > 0 ? ` · ${children.length} nested` : ""}`;
+  const iconBtn = compact ? 26 : 30;
+  const iconSize = compact ? 14 : 16;
   const menuButton = (
     label: string,
     title: string,
     icon: ReactNode,
     action: () => void,
     pressed?: boolean,
+    primary = false,
   ) => (
     <button
       type="button"
@@ -1102,12 +1148,14 @@ export function ClothCornerMenu({
       aria-label={label}
       aria-pressed={pressed}
       title={title}
-      className="grid shrink-0 place-items-center rounded-full text-[var(--text)]"
+      className={`grid shrink-0 place-items-center rounded-full shadow-sm ${
+        primary
+          ? "bg-[var(--accent)] text-[var(--on-accent)]"
+          : "bg-[var(--surface)] text-[var(--text)]"
+      }`}
       style={{ minHeight: 0, minWidth: 0, width: iconBtn, height: iconBtn }}
-      onClick={() => {
-        // Retract first, then act — the bar never lingers over
-        // whatever the icon opened.
-        setOpen(false);
+      onClick={(e) => {
+        e.stopPropagation();
         action();
       }}
     >
@@ -1116,130 +1164,115 @@ export function ClothCornerMenu({
   );
 
   return (
-    <div
-      ref={rootRef}
-      // Closed, the cluster stays inside the border (the name
-      // chip truncates to the cloth's width, never spilling over
-      // a neighbour); open, the menu bar may extend past it.
-      className={`absolute left-0 top-0 z-30 flex items-center gap-0.5 ${
-        open ? "" : "max-w-full"
-      }`}
-      onPointerDown={(e) => e.stopPropagation()}
-    >
-      <LoomIconButton
-        clothId={cloth.id}
-        active={Boolean(router)}
-        size={loomSize}
-        onChip={onChip}
-        label={
-          router
-            ? `Open ${nodeDisplayTitle(router)}, the router for ${cloth.name} — talk there and messages route to its threads`
-            : `Make a ${cloth.kind === "tapestry" ? "superloom" : "loom"} router chat for ${cloth.name}`
-        }
-      />
-      <button
-        type="button"
-        data-no-longpress
-        aria-expanded={open}
-        aria-label={
-          open
-            ? `Retract the ${cloth.name} menu bar`
-            : `Extend the ${cloth.name} menu bar for its other icons`
-        }
-        title={open ? "Retract menu" : "More icons"}
-        className="grid shrink-0 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)]/90 text-[var(--dim)] shadow-sm"
-        style={{ minHeight: 0, minWidth: 0, width: compact ? 16 : 18, height: loomSize }}
-        onClick={() => setOpen((v) => !v)}
+    <>
+      {!hideCornerLoom && (
+      <span
+        className="absolute left-0 top-0 z-30"
+        onPointerDown={(e) => e.stopPropagation()}
       >
-        <ChevronRight
-          size={compact ? 12 : 14}
-          aria-hidden
-          className={`transition-transform duration-200 ${open ? "rotate-180" : ""}`}
+        <LoomIconButton
+          clothId={cloth.id}
+          active={Boolean(router)}
+          size={loomSize}
+          onChip={onChip}
+          label={
+            router
+              ? `Talk to the ${cloth.name} folder — messages route automatically to its threads`
+              : `Talk to the ${cloth.name} folder — makes its loom, messages route automatically`
+          }
         />
-      </button>
-      {open ? (
-        <span className="cloth-menu-extend flex items-center gap-0.5 rounded-full border border-[var(--border)] bg-[var(--raised)] px-1 py-0.5 shadow">
-          {onOpenDetail &&
-            menuButton(
-              `${detailOpen ? "Close" : "Open"} ${cloth.kind} ${cloth.name} detail`,
-              `${cloth.name} detail`,
-              <Layers size={iconSize} aria-hidden />,
-              onOpenDetail,
-            )}
-          {onOpenFullscreen &&
-            menuButton(
-              `Open ${cloth.kind} ${cloth.name} full screen`,
-              `Open ${cloth.name} full screen`,
-              <Maximize2 size={iconSize} aria-hidden />,
-              onOpenFullscreen,
-            )}
-          {menuButton(
-            `${cloth.threadDots ? "Hide" : "Show"} thread dots around the loom when ${cloth.name} is shrunk to a quarter cell`,
-            cloth.threadDots
-              ? "Thread dots on (quarter cell)"
-              : "Thread dots off (quarter cell)",
-            <CircleDot
-              size={iconSize}
-              aria-hidden
-              className={cloth.threadDots ? "text-[var(--accent)]" : "opacity-40"}
-            />,
-            () => toggleDots.mutate(!cloth.threadDots),
-            Boolean(cloth.threadDots),
-          )}
-          {menuButton(
-            `Rename or edit ${cloth.kind} ${cloth.name}`,
-            `Rename or edit ${cloth.name}`,
-            <MoreHorizontal size={iconSize} aria-hidden />,
-            onOpenSettings,
-          )}
-        </span>
-      ) : onOpenDetail ? (
-        <button
-          type="button"
-          data-no-longpress
-          aria-label={`${detailOpen ? "Close" : "Open"} ${cloth.kind} ${cloth.name}`}
-          aria-expanded={detailOpen}
-          title={`${cloth.kind} · ${cloth.name}`}
-          className={`font-display min-w-0 truncate rounded-full bg-[var(--surface)]/90 font-bold leading-tight text-[var(--text)] shadow-sm ${
-            compact ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-1 text-[11px]"
-          }`}
-          style={{ minHeight: 0 }}
-          onClick={onOpenDetail}
-        >
-          {cloth.name}
-        </button>
-      ) : (
-        <span
-          aria-hidden
-          title={`${cloth.kind} · ${cloth.name}`}
-          className={`font-display min-w-0 truncate rounded-full bg-[var(--surface)]/90 font-bold leading-tight text-[var(--text)] shadow-sm ${
-            compact ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-1 text-[11px]"
-          }`}
-        >
-          {cloth.name}
-        </span>
+      </span>
       )}
-    </div>
+      <TileTab
+        label={`${cloth.kind} folder ${cloth.name}`}
+        title={
+          <>
+            <span aria-hidden>📁 </span>
+            {cloth.name}
+          </>
+        }
+        onTitleClick={() => openRouter.mutate(cloth.id)}
+        titleHint={`Talk to the ${cloth.name} folder — messages route automatically · long-press the title to move or resize`}
+        tiny={compact}
+        meta={
+          <span className="mt-0.5 block text-center text-[11px] leading-tight text-[var(--dim)]">
+            {cloth.kind} folder · {counts}
+            <span className="block">Talk here — routes automatically 🧶</span>
+          </span>
+        }
+      >
+        {menuButton(
+          `Talk to the ${cloth.name} folder`,
+          "Talk to this folder — routes automatically",
+          <MessageCircle size={iconSize} aria-hidden />,
+          () => openRouter.mutate(cloth.id),
+          undefined,
+          true,
+        )}
+        {onOpenDetail &&
+          menuButton(
+            `${detailOpen ? "Close" : "Open"} ${cloth.kind} ${cloth.name} detail`,
+            `${cloth.name} detail`,
+            <Layers size={iconSize} aria-hidden />,
+            onOpenDetail,
+          )}
+        {onOpenFullscreen &&
+          menuButton(
+            `Open ${cloth.kind} ${cloth.name} full screen`,
+            `Open ${cloth.name} full screen`,
+            <Maximize2 size={iconSize} aria-hidden />,
+            onOpenFullscreen,
+          )}
+        {menuButton(
+          `${cloth.threadDots ? "Hide" : "Show"} thread dots around the loom when ${cloth.name} is shrunk to a quarter cell`,
+          cloth.threadDots
+            ? "Thread dots on (quarter cell)"
+            : "Thread dots off (quarter cell)",
+          <CircleDot
+            size={iconSize}
+            aria-hidden
+            className={cloth.threadDots ? "" : "opacity-40"}
+          />,
+          () => toggleDots.mutate(!cloth.threadDots),
+          Boolean(cloth.threadDots),
+        )}
+        {onOpenSettings &&
+          menuButton(
+          `Rename or edit ${cloth.kind} ${cloth.name}`,
+          `Rename or edit ${cloth.name}`,
+          <MoreHorizontal size={iconSize} aria-hidden />,
+          onOpenSettings,
+          )}
+      </TileTab>
+      {!hideLabel && (
+        <FolderLabel cloth={cloth} compact={compact} at={labelAt} />
+      )}
+    </>
   );
 }
 
 /**
  * The ultimate condensed form: a cloth (or tapestry) shrunk to a
- * quarter grid cell (0.5x0.5). Just its border, the loom icon
- * centred — tap it and talk to the router, which directs each
- * message to the relevant thread — optionally ringed by a little
+ * quarter grid cell (0.5x0.5). Just its rounded border, the loom
+ * centred — tap it (or the folder name) and talk to the folder,
+ * messages route automatically — optionally ringed by a little
  * dot/icon for each thread inside (each cloth, for a tapestry),
- * tappable to open that thread/cloth directly. Long-press and
- * drag the resize button to grow the border back out.
+ * tappable to open that thread/cloth directly. The ∨ tab still
+ * expands title and icons downward; long-press the title to
+ * move it or grow the border back out with its resize button.
  */
 export function CondensedCloth({
   cloth,
   onChip,
   onSelectCloth,
+  onOpenSettings,
+  onOpenFullscreen,
 }: {
   cloth: Cloth;
   onChip: (chip: DragChip | null) => void;
   onSelectCloth?: (id: number) => void;
+  onOpenSettings?: (id: number) => void;
+  onOpenFullscreen?: (id: number) => void;
 }) {
   const hub = useHub();
   const router = routerForCloth(hub.state, cloth.id);
@@ -1265,13 +1298,16 @@ export function CondensedCloth({
     <div
       role="group"
       aria-label={`${cloth.kind} ${cloth.name}, condensed to a quarter cell with ${dots.length} ${cloth.kind === "cloth" ? "thread" : "cloth"}${dots.length === 1 ? "" : "s"} inside`}
-      title={`${cloth.name} — quarter cell. Tap the loom to talk to its router; long-press to resize the border back out.`}
+      title={`${cloth.name} — quarter cell folder. Tap the loom to talk to it; the ∨ tab expands its title and icons, long-press that title to move or resize.`}
       className="relative h-full w-full"
     >
       {shown.map((dot, i) => {
-        const angle = (-90 + (i * 360) / Math.max(1, shown.length)) * (Math.PI / 180);
-        const left = 50 + 38 * Math.cos(angle);
-        const top = 50 + 38 * Math.sin(angle);
+        // Offset half a step so no dot hides under the ∨ tab.
+        const angle =
+          (-90 + ((i + 0.5) * 360) / Math.max(1, shown.length)) *
+          (Math.PI / 180);
+        const left = 50 + 36 * Math.cos(angle);
+        const top = 54 + 34 * Math.sin(angle);
         const art = "thread" in dot ? nodeArt(dot.thread) : null;
         return (
           <button
@@ -1322,19 +1358,32 @@ export function CondensedCloth({
           +{overflow}
         </span>
       )}
-      <span className="absolute left-1/2 top-1/2 z-20 -translate-x-1/2 -translate-y-1/2">
+      <span className="absolute left-1/2 top-[54%] z-20 -translate-x-1/2 -translate-y-1/2">
         <LoomIconButton
           clothId={cloth.id}
           active={Boolean(router)}
-          size={30}
+          size={26}
           onChip={onChip}
-          label={
-            router
-              ? `Open ${nodeDisplayTitle(router)}, the router for ${cloth.name} — talk there and messages route to its threads`
-              : `Make a ${cloth.kind === "tapestry" ? "superloom" : "loom"} router chat for ${cloth.name}`
-          }
+          label={`Talk to the ${cloth.name} folder — messages route automatically to its threads`}
         />
       </span>
+      <ClothFolderChrome
+        cloth={cloth}
+        router={router}
+        compact
+        hideCornerLoom
+        hideLabel
+        onChip={onChip}
+        onOpenDetail={
+          onSelectCloth ? () => onSelectCloth(cloth.id) : undefined
+        }
+        onOpenFullscreen={
+          onOpenFullscreen ? () => onOpenFullscreen(cloth.id) : undefined
+        }
+        onOpenSettings={
+          onOpenSettings ? () => onOpenSettings(cloth.id) : undefined
+        }
+      />
     </div>
   );
 }
@@ -1448,6 +1497,7 @@ function startMiniResize(
     activated = true;
     if (timer !== null) window.clearTimeout(timer);
     resize.onArrange();
+    announceTilePickedUp();
     document.addEventListener("touchmove", blockScroll, { passive: false });
     if (navigator.vibrate) navigator.vibrate(15);
   };
@@ -1530,7 +1580,7 @@ function MiniResizeChrome({
   return (
     <>
       {resize.arranging && (
-        <span className="absolute left-1/2 top-1 z-20 flex -translate-x-1/2 items-center gap-0.5 rounded-full bg-[var(--text)] py-0.5 pl-2 pr-1 text-[var(--bg)] shadow">
+        <span className="absolute bottom-1 left-1/2 z-20 flex -translate-x-1/2 items-center gap-0.5 rounded-full bg-[var(--text)] py-0.5 pl-2 pr-1 text-[var(--bg)] shadow">
           <span aria-hidden className="font-mono2 text-[11px] font-bold">
             {w}×{h ?? "auto"}
           </span>
@@ -1557,7 +1607,7 @@ function MiniResizeChrome({
         data-resize-handle
         aria-label={`Resize ${label}, currently ${w} wide by ${h === null ? "auto height" : h}. Drag to resize, or focus and use arrow keys.`}
         title="Drag to resize"
-        className="absolute bottom-0 right-0 z-20 flex cursor-nwse-resize touch-none items-end justify-end bg-[var(--accent)] p-1.5 text-[var(--on-accent)] shadow"
+        className="absolute bottom-0 right-0 z-20 flex cursor-nwse-resize touch-none items-end justify-end rounded-br-[10px] rounded-tl-[10px] bg-[var(--accent)] p-1.5 text-[var(--on-accent)] shadow"
         style={{ minHeight: 0, width: handlePx, height: handlePx }}
         onFocus={resize.onArrange}
         onPointerDown={(e) => {
@@ -1603,22 +1653,43 @@ function MiniResizeChrome({
   );
 }
 
-/** Pointer-down routing for a miniature: bottom-right corner
- *  long-presses into resize, anywhere else long-presses into
- *  drag-to-file/nest (and arms the resize handle). */
+/** Pointer-down routing for a miniature. Threads are the
+ *  base: long-press anywhere on the thread (its persistent
+ *  buttons included — a tap still clicks them) to drag it
+ *  (file/move out) and arm its resize button, and long-press
+ *  its bottom-right corner to resize in one gesture.
+ *  Cloths/tapestries keep title pickup: long-press the folder
+ *  name or tab-panel title; presses elsewhere on the border
+ *  just tap/scroll, and the corner resizes once held. Once
+ *  held, dragging anywhere on either moves it. */
 function miniPointerDown(
   _label: string,
   resize: MiniResize,
   longPressDrag: (e: ReactPointerEvent) => void,
+  titleOnly = false,
 ) {
   return (e: ReactPointerEvent) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
     if ((e.target as HTMLElement).closest("[data-no-longpress]")) return;
+    const onTitle = Boolean(
+      (e.target as HTMLElement).closest("[data-tile-title]"),
+    );
+    if (titleOnly && !resize.arranging && !onTitle) return;
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const inCorner =
       e.clientX >= rect.right - MINI_CORNER &&
       e.clientY >= rect.bottom - MINI_CORNER;
-    if (inCorner) {
+    // Corner long-press resizes, except on a thread's
+    // persistent buttons — long-pressing those drags it.
+    const onTileButton = Boolean(
+      (e.target as HTMLElement).closest("[data-tile-button]"),
+    );
+    if (
+      inCorner &&
+      !onTitle &&
+      !onTileButton &&
+      (resize.arranging || !titleOnly)
+    ) {
       e.stopPropagation();
       startMiniResize(e, resize, { immediate: false });
       return;
@@ -1661,24 +1732,65 @@ function MiniThread({
   const recipients = recipientsOfNode(thread).join(", ");
   const { w, h } = resize.size;
   const height = miniHeight(h ?? 1, resize, view);
-  const showSub = w >= 1.5 && (h ?? 1) >= 1;
-  // Same presentation rule as top-level tiles: an enabled icon,
-  // image or thumbnail preview sits centred with the name at
-  // the top left; otherwise (Name only) the name is centred.
+  const tiny = w < 1 || (h ?? 1) < 1;
+  // Threads are the base, nested or not: no ∨ tab (that's for
+  // the cloth/tapestry border around them) — title, buttons
+  // and an icon persistently on the face at every size,
+  // scaling down instead of hiding, and long-press anywhere
+  // on the thread drags/resizes it.
   const shows = tileShows(thread, w, h ?? 1);
   const art = nodeArt(thread);
-  const artMode = (shows.thumb && art.thumb) || shows.icon;
+  const shortRow = view === "list" || ((h ?? 1) < 1 && w >= 1);
+  const btnPx = view === "list" ? 24 : tiny ? 18 : 22;
+  const btnCount = handlers.onUngroupThread ? 3 : 2;
+  const iconPx = shortRow ? 26 : tiny ? 18 : 30;
+  const showMeta =
+    !tiny &&
+    (view === "list" ? w >= 1 : w >= 1.5 && (h ?? 1) >= 1.5);
+  const label = (
+    <span
+      title="Long-press anywhere on the thread to move or resize"
+      className={`font-display flex max-w-full items-center gap-0.5 px-0.5 font-semibold leading-tight text-[var(--text)] ${
+        shortRow ? "justify-start text-left" : "justify-center text-center"
+      }`}
+      style={{
+        fontSize: Math.max(10, miniTitleSize(level) - (tiny ? 3 : 1.5)),
+      }}
+    >
+      <span className={tiny && !shortRow ? "truncate" : "line-clamp-2"}>
+        {title}
+      </span>
+      {thread.pinned ? <span aria-hidden>📌</span> : null}
+    </span>
+  );
+  const iconEl = art.iconImg ? (
+    <img
+      src={art.iconImg}
+      alt=""
+      loading="lazy"
+      className="shrink-0 rounded-[10px] object-cover shadow"
+      style={{ width: iconPx, height: iconPx }}
+    />
+  ) : (
+    <span
+      aria-hidden
+      className="flex shrink-0 items-center justify-center rounded-[10px] bg-[var(--surface)] shadow"
+      style={{ width: iconPx, height: iconPx }}
+    >
+      <NodeGlyph node={thread} size={Math.round(iconPx * 0.56)} />
+    </span>
+  );
+  const iconBtn =
+    "grid shrink-0 place-items-center rounded-full bg-[var(--surface)] text-[var(--text)] shadow-sm";
   return (
     <article
       data-mini
       data-mini-key={resize.key}
       {...(resize.arranging ? { "data-held": true } : {})}
-      className={`tile-press relative overflow-hidden bg-[var(--raised)] ${
+      className={`tile-press relative rounded-[10px] bg-[var(--raised)] ${
         resize.arranging ? "z-10 outline-2 outline-[var(--accent)] [outline-offset:-2px]" : ""
       } ${dragging ? "opacity-35 saturate-50" : ""}`}
       style={{
-        // Threads have 0 padding inside cloths and no border;
-        // only the held miniature draws an outline.
         padding: 0,
         ...(view === "grid"
           ? {
@@ -1692,112 +1804,117 @@ function MiniThread({
               minHeight: height,
             }),
       }}
-      title={`Long-press to drag ${title} onto another cloth or outside to move it out; long-press its bottom-right corner to resize (${w} wide)`}
+      title={`${title} (inside ${insideName}) — long-press anywhere on it to drag it onto another cloth or outside to move it out, or its corner to resize (${w} wide)`}
       onPointerDown={miniPointerDown(`thread ${title}`, resize, longPress)}
       onContextMenu={(e) => e.preventDefault()}
     >
       <button
         type="button"
         aria-label={`Open thread ${title} (inside ${insideName})`}
-        className="relative flex h-full w-full min-w-0 flex-col items-center justify-center text-center"
-        style={{ minHeight: 0, padding: 0 }}
+        className={`relative flex h-full w-full min-w-0 items-center justify-center overflow-hidden rounded-[10px] ${
+          shortRow
+            ? "flex-row gap-2 px-1.5 py-1 text-left"
+            : "flex-col gap-0.5 px-1 pt-1 text-center"
+        }`}
+        style={{
+          minHeight: 0,
+          ...(shortRow
+            ? { paddingRight: btnCount * (btnPx + 4) + 8 }
+            : { paddingBottom: btnPx + 6 }),
+        }}
         onClick={() => hub.openChat(thread.id)}
       >
-        {artMode ? (
+        {shows.thumb && art.thumb ? (
           <>
-            {shows.thumb && art.thumb ? (
-              <img
-                src={art.thumb}
-                alt=""
-                loading="lazy"
-                className="absolute inset-0 h-full w-full object-cover object-center"
-              />
-            ) : art.iconImg ? (
-              <img
-                src={art.iconImg}
-                alt=""
-                loading="lazy"
-                className="shrink-0 rounded-lg object-cover shadow"
-                style={{
-                  width: w < 1 || (h ?? 1) < 1 ? 24 : 36,
-                  height: w < 1 || (h ?? 1) < 1 ? 24 : 36,
-                }}
-              />
-            ) : (
-              <span
-                aria-hidden
-                className="flex shrink-0 items-center justify-center rounded-lg bg-[var(--surface)] shadow"
-                style={{
-                  width: w < 1 || (h ?? 1) < 1 ? 24 : 36,
-                  height: w < 1 || (h ?? 1) < 1 ? 24 : 36,
-                }}
-              >
-                <NodeGlyph node={thread} size={w < 1 || (h ?? 1) < 1 ? 14 : 20} />
-              </span>
-            )}
+            <img
+              src={art.thumb}
+              alt=""
+              loading="lazy"
+              className="absolute inset-0 h-full w-full object-cover object-center"
+            />
+            <span className="absolute left-1 top-1">{iconEl}</span>
             <span
-              aria-hidden
-              className={`font-display pointer-events-none absolute left-1 top-0.5 z-10 max-w-[calc(100%-0.5rem)] truncate font-semibold leading-tight ${
-                shows.thumb && art.thumb
-                  ? "rounded-full bg-black/40 px-1.5 text-white"
-                  : "text-[var(--text)]"
-              }`}
+              title="Long-press anywhere on the thread to move or resize"
+              className="font-display absolute left-1/2 flex -translate-x-1/2 items-center gap-0.5 truncate rounded-full bg-black/45 px-1.5 py-px font-semibold leading-tight text-white backdrop-blur"
               style={{
                 fontSize: Math.max(10, miniTitleSize(level) - 2),
+                bottom: shortRow ? 4 : btnPx + 8,
+                maxWidth: shortRow
+                  ? `calc(100% - ${btnCount * (btnPx + 4) + 16}px)`
+                  : "calc(100% - 0.5rem)",
               }}
             >
-              {title}
-              {thread.pinned ? <span aria-hidden> 📌</span> : null}
+              <span className="truncate">{title}</span>
+              {thread.pinned ? <span aria-hidden>📌</span> : null}
             </span>
           </>
         ) : (
-          <span
-            className={`font-display block max-w-[calc(100%-1.75rem)] font-semibold leading-tight text-[var(--text)] ${
-              view === "grid" && (h ?? 1) > 1 && w >= 1 ? "line-clamp-2" : "truncate"
-            }`}
-            style={{
-              fontSize: w < 1.5 ? Math.max(10, miniTitleSize(level) - 2.5) : miniTitleSize(level) - 0.5,
-            }}
-          >
-            {title}
-            {thread.pinned ? <span aria-hidden> 📌</span> : null}
-          </span>
-        )}
-        {showSub && (
-          <span
-            className={`block max-w-full leading-tight text-[var(--dim)] ${
-              artMode ? "absolute inset-x-0 bottom-0 bg-[var(--raised)]/85" : ""
-            } ${view === "grid" ? "line-clamp-2" : "truncate"}`}
-            style={{ fontSize: Math.max(9, miniTitleSize(level) - 2.5) }}
-          >
-            {thread.body.trim() || recipients}
-          </span>
+          <>
+            {iconEl}
+            <span className={shortRow ? "min-w-0 flex-1" : "max-w-full"}>
+              {label}
+              {showMeta && (
+                <span
+                  className={`mt-0.5 block text-[11px] leading-tight text-[var(--dim)] ${
+                    shortRow ? "truncate text-left" : "text-center"
+                  }`}
+                >
+                  inside {insideName} · {recipients}
+                  {thread.archived ? " · archived" : ""}
+                  {!shortRow && thread.body.trim() && (
+                    <span className="mt-0.5 line-clamp-2 block">
+                      {thread.body.trim()}
+                    </span>
+                  )}
+                </span>
+              )}
+            </span>
+          </>
         )}
       </button>
-      {handlers.onUngroupThread && w >= 2 && (
+      <span
+        className={
+          shortRow
+            ? "absolute right-1 top-1/2 z-10 flex -translate-y-1/2 items-center gap-1"
+            : "absolute bottom-1 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1"
+        }
+      >
         <button
           type="button"
-          data-no-longpress
-          aria-label={`Remove ${title} from ${insideName}`}
-          title="Ungroup"
-          className="absolute right-6 top-0 grid h-[22px] w-[22px] place-items-center rounded-full bg-[var(--raised)] text-[var(--dim)]"
-          style={{ minHeight: 0 }}
-          onClick={() => handlers.onUngroupThread?.(thread)}
+          data-tile-button
+          aria-label={`Details for thread ${title} (inside ${insideName})`}
+          title={`Details for ${title}`}
+          className={iconBtn}
+          style={{ minHeight: 0, minWidth: 0, width: btnPx, height: btnPx }}
+          onClick={() => hub.openNode(thread)}
         >
-          <X size={11} aria-hidden />
+          <Info size={Math.round(btnPx * 0.52)} aria-hidden />
         </button>
-      )}
-      <button
-        type="button"
-        data-no-longpress
-        aria-label={`Rename or edit thread ${title} (inside ${insideName})`}
-        title={`Rename or edit ${title}`}
-        className="absolute right-0 top-0 grid place-items-center rounded-full bg-[var(--raised)]/85 text-[var(--dim)]"
-        style={{ minHeight: 0, minWidth: 0, width: 20, height: 20 }}
-        onClick={() => hub.editNode(thread)}
-      >
-        <MoreHorizontal size={Math.max(12, 16 - level)} aria-hidden />
-      </button>
+        <button
+          type="button"
+          data-tile-button
+          aria-label={`Rename or edit thread ${title} (inside ${insideName})`}
+          title={`Rename or edit ${title}`}
+          className={iconBtn}
+          style={{ minHeight: 0, minWidth: 0, width: btnPx, height: btnPx }}
+          onClick={() => hub.editNode(thread)}
+        >
+          <MoreHorizontal size={Math.round(btnPx * 0.58)} aria-hidden />
+        </button>
+        {handlers.onUngroupThread && (
+          <button
+            type="button"
+            data-tile-button
+            aria-label={`Remove ${title} from ${insideName}`}
+            title={`Remove from ${insideName}`}
+            className={iconBtn}
+            style={{ minHeight: 0, minWidth: 0, width: btnPx, height: btnPx }}
+            onClick={() => handlers.onUngroupThread?.(thread)}
+          >
+            <X size={Math.round(btnPx * 0.52)} aria-hidden />
+          </button>
+        )}
+      </span>
       <MiniResizeChrome label={`thread ${title}`} resize={resize} />
     </article>
   );
@@ -1843,15 +1960,16 @@ function MiniCloth({
       {...(resize.arranging ? { "data-held": true } : {})}
       data-cloth-drop-id={cloth.id}
       data-cloth-kind={cloth.kind}
-      className={`tile-press relative flex flex-col ${
+      className={`tile-press relative flex flex-col rounded-[12px] ${
         resize.arranging ? "z-10 outline-2 outline-[var(--accent)] [outline-offset:-2px]" : ""
       } ${dragging ? "opacity-35 saturate-50" : ""}`}
       style={{
-        // Just a border around its contents (a tapestry a
-        // further, double border): no fill, no header row, 0
-        // padding. The loom + arrow menu sit on the top-left
-        // corner of the border.
-        padding: 0,
+        // Just a rounded border around its contents (a tapestry
+        // a further, double border): no fill, no header row,
+        // minimal padding. Loom on the top-left corner, ∨ tab
+        // top centre, folder name labelling the bottom.
+        padding: 3,
+        borderRadius: 12,
         ...clothBorderStyle(cloth.kind),
         ...(view === "grid"
           ? {
@@ -1865,8 +1983,8 @@ function MiniCloth({
               ...(h === null ? {} : { height: miniHeight(h, resize, view) }),
             }),
       }}
-      title={`${cloth.kind} · ${cloth.name} · ${nestedThreads} thread${nestedThreads === 1 ? "" : "s"}${children.length > 0 ? ` · ${children.length} nested` : ""}. Long-press to drag it onto a ${cloth.kind === "tapestry" ? "tapestry" : "cloth or tapestry"} to nest it, or outside to move it out; long-press its bottom-right corner to resize (${w} wide${condensed ? ", quarter cell" : ""})`}
-      onPointerDown={miniPointerDown(`${cloth.kind} ${cloth.name}`, resize, longPress)}
+      title={`${cloth.kind} folder · ${cloth.name} · ${nestedThreads} thread${nestedThreads === 1 ? "" : "s"}${children.length > 0 ? ` · ${children.length} nested` : ""}. Talk to it and messages route automatically; long-press its title to drag it onto a ${cloth.kind === "tapestry" ? "tapestry" : "cloth or tapestry"} to nest it, outside to move it out, or to resize (${w} wide${condensed ? ", quarter cell" : ""})`}
+      onPointerDown={miniPointerDown(`${cloth.kind} ${cloth.name}`, resize, longPress, true)}
       onContextMenu={(e) => e.preventDefault()}
     >
       {condensed ? (
@@ -1875,12 +1993,17 @@ function MiniCloth({
             cloth={cloth}
             onChip={handlers.onChip}
             onSelectCloth={handlers.onSelectCloth}
+            onOpenSettings={handlers.onOpenSettings}
+            onOpenFullscreen={handlers.onOpenFullscreen}
           />
         </div>
       ) : (
         <>
           {!seen && level < 5 ? (
-            <div className={h === null ? "overflow-hidden" : "min-h-0 flex-1 overflow-y-auto"}>
+            <div
+              className={h === null ? "overflow-hidden" : "min-h-0 flex-1 overflow-y-auto"}
+              style={{ paddingBottom: 20 }}
+            >
               <NestedContents
                 cloth={cloth}
                 level={level + 1}
@@ -1902,11 +2025,12 @@ function MiniCloth({
               deeper nesting inside — open to see
             </button>
           )}
-          <ClothCornerMenu
+          <ClothFolderChrome
             cloth={cloth}
             router={router}
             compact
             loomSize={w < 1 ? 22 : 24}
+            labelAt="bottom"
             onChip={handlers.onChip}
             onOpenDetail={() => handlers.onSelectCloth(cloth.id)}
             onOpenFullscreen={
@@ -1929,8 +2053,10 @@ function MiniCloth({
 
 /** The contents of a cloth/tapestry as nested miniatures inside
  *  its border: its direct threads, then its nested
- *  cloths/tapestries (each a border of their own), flush with 0
- *  padding. Long lists cap with an in-place "+N more" so a big
+ *  cloths/tapestries (each a border of their own), minimal
+ *  padding (3px gaps, slight rounded corners, cells bounce a
+ *  little when resized or repositioned). Long lists cap with
+ *  an in-place "+N more" so a big
  *  cloth stays a tile, not a page. Contents follow the chats
  *  view: a list in list view, a grid in grid view. The grid is
  *  as many units wide as the cloth itself (halfCols half-columns,
@@ -1976,8 +2102,8 @@ export function NestedContents({
   const childCap = showAll ? Number.POSITIVE_INFINITY : level <= 1 ? 3 : 2;
   const shownThreads = showAllThreads ? threads : threads.slice(0, threadCap);
   const shownChildren = showAllChildren ? children : children.slice(0, childCap);
-  // Contents sit flush: 0 padding, 0 gap, no cell borders.
-  const gap = 0;
+  // Minimal padding: 3px gaps, no cell borders.
+  const gap = 3;
   const instanceId = useId().replace(/[^a-zA-Z0-9]/g, "");
   // Height units match width units in grid view: half-row =
   // container width / halfCols, so a 1x1 miniature is exactly
@@ -2008,7 +2134,10 @@ export function NestedContents({
   const rowUnit =
     view === "grid" && containerW > 0
       ? Math.min(
-          Math.max(containerW / halfCols, fixedHalfRow),
+          Math.max(
+            (containerW - gap * (halfCols - 1)) / halfCols,
+            fixedHalfRow,
+          ),
           Math.max(36, 66 - (level - 1) * 6),
         )
       : fixedHalfRow;
@@ -2151,10 +2280,24 @@ export function NestedContents({
     onCommit: (size) => commit(key, size, save),
   });
 
+  // Miniatures bounce a little when a resize/reposition moves
+  // them or their siblings.
+  const flipKey = [
+    ...shownThreads.map((t) => {
+      const size = sizeFor(`thread:${t.id}`, threadNestedSize(t));
+      return `thread:${t.id}:${size.w}x${size.h ?? "auto"}`;
+    }),
+    ...shownChildren.map((c) => {
+      const size = sizeFor(`cloth:${c.id}`, clothNestedSize(c));
+      return `cloth:${c.id}:${size.w}x${size.h ?? "auto"}`;
+    }),
+  ].join(",");
+  useFlipBounce(containerEl, flipKey, "[data-mini]", view, preview !== null);
+
   if (threads.length === 0 && children.length === 0) {
     return (
       <p
-        className="flex h-full min-h-full items-center justify-center px-3 py-2 text-center text-[var(--dim)]"
+        className="flex h-full min-h-full items-center justify-center px-3 pb-2 pt-6 text-center text-[var(--dim)]"
         style={{ fontSize: Math.max(9.5, miniTitleSize(level) - 2) }}
       >
         <span className="min-w-0">
@@ -2170,7 +2313,9 @@ export function NestedContents({
       ref={setContainerEl}
       data-nested-container
       className={
-        view === "grid" ? "grid grid-flow-row-dense" : "flex flex-col"
+        view === "grid"
+          ? "relative grid grid-flow-row-dense"
+          : "relative flex flex-col"
       }
       style={{
         gap,
@@ -2310,17 +2455,19 @@ export function ClothTile({
     <article
       data-cloth-drop-id={cloth.id}
       data-cloth-kind={cloth.kind}
-      className="relative flex h-full items-stretch"
+      className="relative flex h-full items-stretch rounded-[12px]"
       style={{
-        // Just a border around its contents — a tapestry a
-        // further, double border around cloths. No fill, no
-        // header row, 0 padding: the threads fill the cloth and
-        // the loom + arrow menu sit on the border's top-left
-        // corner. Selection strengthens the border.
-        padding: 0,
+        // Just a rounded border around its contents — a
+        // tapestry a further, double border around cloths. A
+        // folder you can talk to: no fill, no header row,
+        // minimal padding, loom on the top-left corner, ∨ tab
+        // top centre, name labelling the bottom. Selection
+        // strengthens the border.
+        padding: 3,
+        borderRadius: 12,
         ...clothBorderStyle(cloth.kind, selected),
       }}
-      title={`${cloth.kind} · ${cloth.name}${parentName ? ` · in ${parentName}` : ""}${depth > 0 ? ` · nested ${depth} deep` : ""} · ${counts}${children.length > 0 ? ` · ${children.length} nested` : ""}`}
+      title={`${cloth.kind} folder · ${cloth.name}${parentName ? ` · in ${parentName}` : ""}${depth > 0 ? ` · nested ${depth} deep` : ""} · ${counts}${children.length > 0 ? ` · ${children.length} nested` : ""}. Talk to it and messages route automatically; long-press its title to move or resize.`}
     >
       {condensed ? (
         <div className="min-h-0 min-w-0 flex-1">
@@ -2328,11 +2475,13 @@ export function ClothTile({
             cloth={cloth}
             onChip={onChip}
             onSelectCloth={onSelectCloth}
+            onOpenSettings={onOpenSettings}
+            onOpenFullscreen={onOpenFullscreen}
           />
         </div>
       ) : (
         <>
-          {/* Its contents, flush inside the border: 0 padding.
+          {/* Its contents inside the border, minimal padding.
               The contents grid is as wide as the cloth, so a
               thread inside is the same square tile as outside. */}
           <div
@@ -2341,6 +2490,7 @@ export function ClothTile({
                 ? "min-h-0 min-w-0 flex-1 overflow-y-auto"
                 : "min-w-0 flex-1"
             }
+            style={{ paddingBottom: 22 }}
           >
             <NestedContents
               cloth={cloth}
@@ -2351,11 +2501,12 @@ export function ClothTile({
               halfCols={Math.min(6, Math.max(2, Math.round(tileW * 2)))}
             />
           </div>
-          <ClothCornerMenu
+          <ClothFolderChrome
             cloth={cloth}
             router={router}
             loomSize={view === "grid" ? 28 : 30}
             detailOpen={selected}
+            labelAt="bottom"
             onChip={onChip}
             onOpenDetail={onSelect}
             onOpenFullscreen={() => onOpenFullscreen(cloth.id)}
@@ -2413,7 +2564,7 @@ export function ClothSettingsSheet({
     mutationFn: () => api.deleteCloth({ id: cloth.id }),
     onSuccess: (r) => {
       hub.notice(
-        `${cloth.name} unpicked — ${r.movedChildren} nested group${r.movedChildren === 1 ? "" : "s"} moved up, ${r.ungroupedThreads} thread${r.ungroupedThreads === 1 ? "" : "s"} ungrouped${r.orphanedRouters > 0 ? ", its router kept unscoped" : ""}. Nothing deleted.`,
+        `${cloth.name} unpicked — ${r.movedChildren} nested group${r.movedChildren === 1 ? "" : "s"} moved up, ${r.ungroupedThreads} thread${r.ungroupedThreads === 1 ? "" : "s"} ungrouped${r.orphanedRouters > 0 ? ", its folder conversation kept unscoped" : ""}. Nothing deleted.`,
       );
       onDeleted?.();
       onClose();
@@ -2446,7 +2597,7 @@ export function ClothSettingsSheet({
           {children.length > 0
             ? ` · ${children.length} nested inside`
             : ""}
-          {router ? ` · 🧶 ${nodeDisplayTitle(router)}` : " · no router yet"}
+          {router ? " · 🧶 talkable folder" : " · talk to make its loom"}
         </p>
         <form
           onSubmit={(e) => {
@@ -2532,16 +2683,12 @@ export function ClothSettingsSheet({
             onBeforeOpen={onClose}
             label={
               router
-                ? `Open ${nodeDisplayTitle(router)}, the router for ${cloth.name}`
-                : `Make a ${cloth.kind === "tapestry" ? "superloom" : "loom"} router chat for ${cloth.name}`
+                ? `Talk to the ${cloth.name} folder — messages route automatically`
+                : `Talk to the ${cloth.name} folder — messages route automatically`
             }
           />
           <span className="text-sm text-[var(--dim)]">
-            {router
-              ? `Open ${nodeDisplayTitle(router)}`
-              : cloth.kind === "tapestry"
-                ? "Make its superloom"
-                : "Make its loom"}
+            Talk to this folder — routes automatically
           </span>
           {confirmDelete ? (
             <>
@@ -2592,19 +2739,19 @@ export function ClothSettingsSheet({
             Thread dots {cloth.threadDots ? "on" : "off"}
           </button>
           <span className="min-w-0 flex-1 text-xs text-[var(--dim)]">
-            Shrink this {cloth.kind} to a quarter cell (long-press, drag
-            its resize button to 0.5×0.5) and it condenses to the loom
+            Shrink this {cloth.kind} to a quarter cell (long-press its
+            title, drag its resize button to 0.5×0.5) and it condenses to the loom
             centred
             {cloth.threadDots
               ? `, ringed by a dot for each ${cloth.kind === "cloth" ? "thread" : "cloth"} inside`
               : ""}
-            . Talk to the loom and it routes messages to the right
-            threads.
+            . Talk to the folder and messages route automatically
+            to the right threads.
           </span>
         </div>
         <p className="text-xs text-[var(--dim)]">
           Unpicking deletes only the {cloth.kind}: nested groups move up,
-          threads become ungrouped, its router survives unscoped.
+          threads become ungrouped, its folder conversation survives unscoped.
         </p>
         {error && (
           <p role="alert" className="text-sm" style={{ color: "var(--danger)" }}>
@@ -2719,14 +2866,16 @@ export function ClothDetailPanel({
           onChip={onChip}
           label={
             router
-              ? `Open ${nodeDisplayTitle(router)}, the router for ${cloth.name}`
-              : `Make a ${cloth.kind === "tapestry" ? "superloom" : "loom"} router chat for ${cloth.name}`
+              ? `Talk to the ${cloth.name} folder — messages route automatically`
+              : `Talk to the ${cloth.name} folder — messages route automatically`
           }
         />
         <span className="min-w-0 flex-1 text-xs text-[var(--dim)]">
-          {router
-            ? `${loomTierLabel(routerTier ?? "loom")} routes this ${cloth.kind === "tapestry" ? "supergroup" : "group"}: directly into its threads${cloth.kind === "tapestry" ? ", or by delegating to a nested cloth's loom" : ""} — its discretion, receipted in the router chat.`
-            : `No router yet — drag the 🧶 icon onto this ${cloth.kind} in the grid, or make its ${cloth.kind === "tapestry" ? "superloom" : "loom"} here.`}
+          Talk to this folder and messages route automatically
+          {cloth.kind === "tapestry"
+            ? " across its cloths, directly or through a folder nested inside"
+            : " to the right thread inside"}
+          , receipted in the folder. 🧶 {loomTierLabel(routerTier ?? (cloth.kind === "tapestry" ? "superloom" : "loom"))}.
         </span>
       </div>
 
@@ -2945,8 +3094,8 @@ export function ClothFullscreen({
           onChip={onChip}
           label={
             router
-              ? `Open ${nodeDisplayTitle(router)}, the router for ${cloth.name}`
-              : `Make a ${cloth.kind === "tapestry" ? "superloom" : "loom"} router chat for ${cloth.name}`
+              ? `Talk to the ${cloth.name} folder — messages route automatically`
+              : `Talk to the ${cloth.name} folder — messages route automatically`
           }
         />
         <button
@@ -3182,8 +3331,6 @@ export function loomSuggestions(
     .slice(0, 5);
 }
 
-const LOOM_AUTO_KEY = "muse-hub-loom-auto-v1";
-
 export function LoomPanel({
   node: source,
   onWoven,
@@ -3194,13 +3341,6 @@ export function LoomPanel({
   const hub = useHub();
   const [text, setText] = useState("");
   const [pickedId, setPickedId] = useState<number | null>(null);
-  const [auto, setAuto] = useState(() => {
-    try {
-      return localStorage.getItem(LOOM_AUTO_KEY) === "1";
-    } catch {
-      return false;
-    }
-  });
   const [error, setError] = useState("");
   const tier = loomTierOf(source) ?? "omniloom";
   const scopeCloth = hub.state.cloths.find(
@@ -3222,12 +3362,8 @@ export function LoomPanel({
   const weave = useMutation({
     mutationFn: async () => {
       if (!target) throw new Error("Pick a thread or router to weave into first.");
-      const mode: "suggested" | "auto" | "manual" =
-        auto && strong && target.id === top?.node.id
-          ? "auto"
-          : top && target.id === top.node.id
-            ? "suggested"
-            : "manual";
+      const mode: "suggested" | "manual" =
+        top && target.id === top.node.id ? "suggested" : "manual";
       const body = targetIsRouter
         ? `🧶 Delegated from ${nodeDisplayTitle(source)}: weave this into the right thread in your scope — or delegate further down if a nested loom fits better.\n\n${text.trim()}`
         : text.trim();
@@ -3263,10 +3399,10 @@ export function LoomPanel({
 
   const scopeText =
     tier === "omniloom"
-      ? "every thread — directly, or by delegating to a cloth's loom or a tapestry's superloom"
+      ? "every thread, directly or through a folder inside"
       : scopeCloth
-        ? `the threads in ${scopeCloth.kind === "tapestry" ? "the cloths nested in" : ""} “${scopeCloth.name}”${delegates.length > 0 ? ", directly or by delegating to a nested router" : ""}`
-        : "nothing — its cloth/tapestry was unpicked";
+        ? `the threads in ${scopeCloth.kind === "tapestry" ? "the cloths nested in" : ""} “${scopeCloth.name}”${delegates.length > 0 ? ", or through a folder nested inside" : ""}`
+        : "nothing — its folder was unpicked";
 
   return (
     <section
@@ -3274,86 +3410,58 @@ export function LoomPanel({
       className="rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)] p-3"
     >
       <div className="flex flex-wrap items-center gap-2">
-        <span aria-hidden>🧶</span>
+        <span aria-hidden>📁</span>
         <h3 className="font-display text-base font-bold text-[var(--text)]">
-          Weave a message
+          {scopeCloth
+            ? `Talk to the ${scopeCloth.name} folder`
+            : tier === "omniloom"
+              ? "Talk to the Omniloom"
+              : "Folder"}
         </h3>
         <span className="font-mono2 text-[11px] uppercase tracking-wide text-[var(--dim)]">
-          {loomTierLabel(tier)}
-          {scopeCloth ? ` · ${scopeCloth.name}` : " · megarouter"}
+          🧶 {loomTierLabel(tier)} · routes automatically
         </span>
-        <label className="ml-auto flex items-center gap-2 text-xs text-[var(--dim)]">
-          Auto-weave strong matches
-          <button
-            type="button"
-            role="switch"
-            aria-checked={auto}
-            aria-label={`Auto-weave strong matches ${auto ? "on" : "off"}`}
-            className="relative h-7 w-12 shrink-0 rounded-full border border-[var(--border)] transition-colors"
-            style={{ background: auto ? "var(--teal)" : "var(--raised)" }}
-            onClick={() => {
-              const next = !auto;
-              setAuto(next);
-              try {
-                localStorage.setItem(LOOM_AUTO_KEY, next ? "1" : "0");
-              } catch {
-                // Session-only is fine.
-              }
-            }}
-          >
-            <span
-              aria-hidden
-              className="absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow transition-all"
-              style={{ left: auto ? "calc(100% - 1.375rem)" : "0.125rem" }}
-            />
-          </button>
-        </label>
       </div>
       {tier === "omniloom" && (
         <div className="mt-2 rounded-xl border border-[var(--border)] bg-[var(--bg)] p-3 text-sm text-[var(--text)]">
-          <p className="font-display font-bold">🧶 Looming, briefly</p>
+          <p className="font-display font-bold">🧶 Folders you can talk to</p>
           <p className="mt-1 text-[var(--dim)]">
-            A <strong>loom</strong> is a router chat for one cloth: write
-            there and it weaves each message into the right thread in
-            that cloth. A <strong>superloom</strong> routes a whole
-            tapestry — it can weave directly into any thread in its
-            cloths, or delegate to a cloth's loom and let that loom
-            pick. The <strong>Omniloom</strong> is the megarouter over
-            everything, with the same discretion across looms,
-            superlooms and threads.
-          </p>
-          <p className="mt-1 text-[var(--dim)]">
-            To add one: drag the 🧶 icon in the threads list onto any
-            cloth (adds its loom) or tapestry (adds its superloom) —
-            miniature or full-size. Tap a cloth's 🧶 to open its
-            router. Every weave and delegation is receipted in the
-            router chat.
+            Every cloth and tapestry is a <strong>folder</strong>: talk
+            to it and your message routes automatically to the right
+            thread inside. A tapestry folder routes across its cloths,
+            the <strong>Omniloom</strong> across everything. Looms
+            never list as separate chats — the folder is the chat.
+            Every route is receipted in the folder it came from.
           </p>
         </div>
       )}
       <p className="mt-1 text-xs text-[var(--dim)]">
-        Write it here; this {loomTierLabel(tier).toLowerCase()} suggests
-        where it belongs among {scopeText} (title, recipient and cloth
-        match — reasons shown).{" "}
-        {auto
-          ? "Auto-weave is on: a strong match weaves straight there, anything weaker waits for your pick."
-          : "Suggestions only — nothing moves until you weave it."}
+        Just talk in the composer below — each message routes
+        automatically among {scopeText}, and the receipt lands here
+        naming where it went. If nothing fits, it says so here
+        instead of forcing it into the wrong thread.
       </p>
       {orphaned ? (
         <p className="mt-2 text-sm" style={{ color: "var(--danger)" }}>
-          This router's cloth/tapestry was unpicked, so it has no scope
-          to route within. Drag the loom onto a cloth or tapestry in
-          the chats list to make a scoped router; receipts here stay.
+          This folder was unpicked, so it has no scope to route
+          within. Drag the 🧶 onto a cloth or tapestry in the chats
+          list to talk to that folder instead; receipts here stay.
         </p>
       ) : threads.length === 0 && delegates.length === 0 ? (
         <p className="mt-2 text-sm text-[var(--dim)]">
           Nothing in scope yet — file threads into{" "}
           {scopeCloth ? `“${scopeCloth.name}”` : "a cloth"} (drag them
-          onto it in the chats grid) and this router can weave into
-          them.
+          onto it in the chats grid) and talking to this folder can
+          route into them.
         </p>
       ) : (
-        <>
+        <details className="mt-2">
+          <summary
+            aria-label="Route a message by hand instead"
+            className="cursor-pointer text-xs font-semibold text-[var(--dim)]"
+          >
+            Route by hand instead
+          </summary>
           <label className="sr-only" htmlFor="loom-text">
             Message to weave into a thread
           </label>
@@ -3420,7 +3528,7 @@ export function LoomPanel({
                 >
                   <option value="">Pick a target…</option>
                   {delegates.length > 0 && (
-                    <optgroup label="Delegate to a router below">
+                    <optgroup label="Delegate to a folder inside">
                       {delegates.map((n) => (
                         <option key={n.id} value={n.id}>
                           🧶 {nodeDisplayTitle(n)}
@@ -3450,13 +3558,13 @@ export function LoomPanel({
                   {weave.isPending
                     ? "Weaving…"
                     : target
-                      ? `${auto && strong && target.id === top?.node.id ? "Auto-" : ""}${targetIsRouter ? "Delegate to" : "Weave into"} ${nodeDisplayTitle(target)}`
+                      ? `${targetIsRouter ? "Delegate to" : "Weave into"} ${nodeDisplayTitle(target)}`
                       : "Weave"}
                 </button>
               </div>
             </div>
           )}
-        </>
+        </details>
       )}
       {error && (
         <p role="alert" className="mt-1 text-sm" style={{ color: "var(--danger)" }}>

@@ -231,10 +231,17 @@ export function agentCommunicaeEnabled(node: Node): boolean {
 
 /** Display name: the main conversation is always "Main Chat",
  *  whatever title sync gave the underlying node; the agent-only
- *  communicae chat is always "Gang ↔ Nyx". */
+ *  communicae chat is always "Gang ↔ Nyx"; a loom is its folder
+ *  ("📁 <folder name>"), not a separate router chat. */
 export function nodeDisplayTitle(node: Node): string {
   if (isAgentCommunicaeChat(node)) return "Gang ↔ Nyx";
-  return isMainChat(node) ? "Main Chat" : node.title;
+  if (isMainChat(node)) return "Main Chat";
+  const tier = loomTierOf(node);
+  if (tier === "loom" || tier === "superloom") {
+    const name = node.title.replace(/^(?:🧶\s*)?(?:Superloom|Loom)\s*·\s*/i, "");
+    return name && name !== node.title ? `📁 ${name}` : node.title;
+  }
+  return node.title;
 }
 
 export function timeAgo(iso: string): string {
