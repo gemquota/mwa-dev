@@ -75,13 +75,14 @@ async function blobPut(pathname, value) {
         "x-access": "private",
         "x-add-random-suffix": "0",
         "x-allow-overwrite": "1",
-        "x-cache-control-max-age": "0",
+        "x-cache-control-max-age": "60",
       },
       body: JSON.stringify(value),
     },
   );
   if (!res.ok) {
-    throw new Error(`Hosted storage write failed (${res.status}).`);
+    const detail = (await res.text().catch(() => "")).slice(0, 300);
+    throw new Error(`Hosted storage write failed (${res.status}): ${detail}`);
   }
   return res.json();
 }
