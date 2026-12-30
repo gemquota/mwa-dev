@@ -92,9 +92,12 @@
   .toast-in { animation: none; }
 }
 
-/* Long-press arrange/reorganise rows and tiles. No wiggle animation:
-   the grip, resize handle and arrange bar signal the mode, and targets
-   stay still to grab (a rotating handle is a moving target). */
+/* Long-press held tiles/miniatures. No wiggle animation and no
+   reorganise mode: the held cell's outline + its resize button
+   signal the hold, and targets stay still to grab (a rotating
+   handle is a moving target). Cells are borderless and flush;
+   the held outline draws inside the cell so it never overlaps
+   a neighbour. */
 .tile-press {
   -webkit-touch-callout: none;
   -webkit-user-select: none;
@@ -108,46 +111,61 @@
 }
 .tile-selected {
   outline: 2px solid var(--accent);
-  outline-offset: 2px;
-  border-radius: var(--radius);
+  outline-offset: -2px;
 }
 
-/* Work Queue sync drawer (ported from 💕🦑🐙): full-screen, separate
-   from the menu, expanding downwards/outwards on open and retracting
-   the same way on close. Transform/opacity/clip-path only. */
-@keyframes queue-drawer-in {
+/* Top-bar pop-outs expand from the button that opened them
+   (Dayne, 2026-12-30): the panel is anchored at the top right,
+   under its button, and unfurls downward (and leftward to its
+   full width) from a button-width slot at --pop-x, the button's
+   centre measured from the panel's left edge. The Work Queue
+   sync drawer is the full-screen version of the same motion,
+   retracting back into its 🐙 button on close.
+   Transform/opacity/clip-path only; content never scales. */
+@keyframes popdown-in {
   from {
     opacity: 0;
-    clip-path: inset(0 6% 100% 6%);
+    clip-path: inset(
+      0
+      calc(100% - var(--pop-x, calc(100% - 1.5rem)) - var(--pop-half, 1.0625rem))
+      100%
+      calc(var(--pop-x, calc(100% - 1.5rem)) - var(--pop-half, 1.0625rem))
+      round var(--pop-radius, 1.5rem)
+    );
     transform: translateY(-6px);
   }
   to {
     opacity: 1;
-    clip-path: inset(0 0 0 0);
+    clip-path: inset(0 0 0 0 round var(--pop-radius, 1.5rem));
     transform: translateY(0);
   }
 }
-@keyframes queue-drawer-out {
+@keyframes popdown-out {
   from {
     opacity: 1;
-    clip-path: inset(0 0 0 0);
+    clip-path: inset(0 0 0 0 round var(--pop-radius, 1.5rem));
     transform: translateY(0);
   }
   to {
     opacity: 0;
-    clip-path: inset(0 6% 100% 6%);
+    clip-path: inset(
+      0
+      calc(100% - var(--pop-x, calc(100% - 1.5rem)) - var(--pop-half, 1.0625rem))
+      100%
+      calc(var(--pop-x, calc(100% - 1.5rem)) - var(--pop-half, 1.0625rem))
+      round var(--pop-radius, 1.5rem)
+    );
     transform: translateY(-6px);
   }
 }
+.popdown-in,
 .queue-drawer-in {
   will-change: clip-path, transform, opacity;
-  animation: queue-drawer-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
-  transform-origin: top center;
+  animation: popdown-in 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .queue-drawer-out {
   will-change: clip-path, transform, opacity;
-  animation: queue-drawer-out 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  transform-origin: top center;
+  animation: popdown-out 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 @keyframes queue-panel-in {
   from {
@@ -163,6 +181,7 @@
   animation: queue-panel-in 220ms ease-out;
 }
 @media (prefers-reduced-motion: reduce) {
+  .popdown-in,
   .queue-drawer-in,
   .queue-drawer-out,
   .queue-panel-in {
@@ -191,6 +210,31 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .drawer-in, .drawer-in-right { animation: none; }
+}
+
+/* Cloth corner menu bar (2026-12-30): the loom sits on the
+   cloth/tapestry border's top-left corner with a right arrow
+   beside it; tapping the arrow extends this bar rightward out
+   of the arrow to reveal the other icons, and tapping any icon
+   retracts it. Clip-path/opacity only — icons never scale. */
+@keyframes cloth-menu-extend {
+  from {
+    opacity: 0;
+    clip-path: inset(0 100% 0 0 round 999px);
+  }
+  to {
+    opacity: 1;
+    clip-path: inset(0 0 0 0 round 999px);
+  }
+}
+.cloth-menu-extend {
+  will-change: clip-path, opacity;
+  animation: cloth-menu-extend 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .cloth-menu-extend {
+    animation: none;
+  }
 }
 
 /* Drop target while dragging a thread onto a cloth or a cloth onto

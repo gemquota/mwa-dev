@@ -267,6 +267,33 @@ function drawerHiddenFromMeta(meta: Map<string, string>): string[] {
 // a stored order can never hide a component.
 const LAYOUT_ORDER_PREFIX = "layout_order:";
 
+/** Curated chats-grid order carried by a move-out commit, so
+ *  unparenting a cloth/thread and placing it at the exact slot
+ *  it was dragged to land in one write — the tile never flashes
+ *  at the bottom (or wherever the old sort put it) first. */
+const gridOrderArg = z
+  .array(z.string().trim().min(1).max(1000))
+  .min(1)
+  .max(1000)
+  .optional();
+
+function assertChatGridOrder(ids: string[] | undefined): void {
+  if (ids && new Set(ids).size !== ids.length) {
+    throw new Error("Layout order contains duplicates.");
+  }
+}
+
+async function writeChatGridOrder(
+  ctx: Ctx,
+  ids: string[] | undefined,
+): Promise<void> {
+  if (!ids) return;
+  assertChatGridOrder(ids);
+  await setMeta(ctx, {
+    [`${LAYOUT_ORDER_PREFIX}items:chat-grid`]: JSON.stringify(ids),
+  });
+}
+
 function layoutOrdersFromMeta(meta: Map<string, string>): Record<string, string[]> {
   const out: Record<string, string[]> = {};
   for (const [key, value] of meta) {
@@ -4084,6 +4111,75 @@ function descendantClothIds(rows: ClothRow[], rootId: number): Set<number> {
   return out;
 }
 
+/**
+ * Border model (2026-12-30): a cloth is just a border around its
+ * threads, a tapestry a further border around cloths. When a
+ * thread is filed in or a cloth nested in, the border grows —
+ * never shrinks — to wrap the contents as square 1x1 tiles, so
+ * an empty cloth/tapestry stays one tile and a filled one fits
+ * what it holds. A cloth deliberately shrunk below one tile
+ * (the quarter-cell condensed form) is left alone: filing into
+ * it updates its thread dots, not its size. Growth cascades to
+ * ancestors so a tapestry border keeps wrapping a cloth that
+ * just grew. Manual resize can still make any border smaller
+ * than its contents (they scroll inside) or larger.
+ */
+async function fitClothBorder(ctx: Ctx, clothId: number): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  let cursor: number | null = clothId;
+  const seen = new Set<number>();
+  while (cursor !== null && !seen.has(cursor)) {
+    seen.add(cursor);
+    const [cloth] = await db
+      .select()
+      .from(schema.cloths)
+      .where(eq(schema.cloths.id, cursor))
+      .limit(1);
+    if (!cloth) return;
+    const [allCloths, chats] = await Promise.all([
+      db.select().from(schema.cloths),
+      db.select().from(schema.nodes).where(eq(schema.nodes.kind, "chat")),
+    ]);
+    const directThreads = chats.filter(
+      (n) =>
+        !n.archived &&
+        loomTierOf(n) === null &&
+        parseMeta(n.meta).clothId === cloth.id,
+    ).length;
+    const children = allCloths.filter((c) => c.parentId === cloth.id).length;
+    const count = directThreads + children;
+    if (count > 0) {
+      const cols = Math.min(3, Math.ceil(Math.sqrt(count)));
+      const rows = Math.min(3, Math.ceil(count / cols));
+      const patch: Partial<ClothRow> = {};
+      // Top-level tile: grow only when the current area cannot
+      // hold the contents, and never shrink a dimension the
+      // user set wider/taller than the fit.
+      if (
+        cloth.tileW >= 1 &&
+        cloth.tileH >= 1 &&
+        cloth.tileW * cloth.tileH < count
+      ) {
+        patch.tileW = Math.min(4, Math.max(cloth.tileW, cols));
+        patch.tileH = Math.min(3, Math.max(cloth.tileH, rows));
+      }
+      // Nested miniature: height fits contents when nestedH is
+      // null, so only the width needs to wrap the columns.
+      const nestedW = cloth.nestedW ?? 1;
+      if (cloth.parentId !== null && nestedW >= 1 && nestedW < cols) {
+        patch.nestedW = cols;
+      }
+      if (Object.keys(patch).length > 0) {
+        await db
+          .update(schema.cloths)
+          .set({ ...patch, updatedAt: new Date() })
+          .where(eq(schema.cloths.id, cloth.id));
+      }
+    }
+    cursor = cloth.parentId;
+  }
+}
+
 function routerTitle(tier: LoomTier, clothName?: string): string {
   if (tier === "omniloom") return "The Omniloom";
   return tier === "superloom"
@@ -4155,6 +4251,7 @@ export const Actions = {
           tileH: z.number(),
           nestedW: z.number().nullable(),
           nestedH: z.number().nullable(),
+          threadDots: z.number(),
           createdAt: z.string(),
           updatedAt: z.string(),
         }),
@@ -4298,6 +4395,7 @@ export const Actions = {
           tileH: c.tileH,
           nestedW: c.nestedW,
           nestedH: c.nestedH,
+          threadDots: c.threadDots,
           createdAt: c.createdAt.toISOString(),
           updatedAt: c.updatedAt.toISOString(),
         })),
@@ -8677,7 +8775,7 @@ export const Actions = {
 
   createCloth: defineAction({
     description:
-      "Creates a cloth (a named, nestable group of threads) or a tapestry (a meta-group cloths nest inside). A cloth's parent may be a cloth or tapestry; a tapestry's parent may only be a tapestry.",
+      "Creates a cloth (a named border around threads) or a tapestry (a further border around cloths), defaulting to one square tile while empty and growing to wrap contents filed or nested into it. A cloth's parent may be a cloth or tapestry; a tapestry's parent may only be a tapestry.",
     request: z.object({
       kind: z.enum(schema.CLOTH_KINDS).default("cloth"),
       name: z.string().trim().min(1).max(80),
@@ -8698,9 +8796,10 @@ export const Actions = {
       const sort = siblings.reduce((max, c) => Math.max(max, c.sort), 0) + 10;
       const [row] = await db
         .insert(schema.cloths)
-        .values({ kind: args.kind, name: args.name, parentId: args.parentId, sort, tileW: 2, tileH: 1.5 })
+        .values({ kind: args.kind, name: args.name, parentId: args.parentId, sort, tileW: 1, tileH: 1 })
         .returning({ id: schema.cloths.id });
       if (!row) throw new Error("Cloth was not created.");
+      if (args.parentId !== null) await fitClothBorder(ctx, args.parentId);
       ctx.invalidateQueries();
       return { id: row.id };
     },
@@ -8708,16 +8807,18 @@ export const Actions = {
 
   updateCloth: defineAction({
     description:
-      "Renames a cloth/tapestry (its router chat retitles with it), moves it under a new parent (null = top level), and/or sets its list-row width percent (35-100), its grid tile span in the 3-wide chats grid, or its nested miniature span inside its parent (nestedW/nestedH 0.5-3 in half steps, 1 = standard width; null nestedH = height fits contents). Cycles and kind violations (tapestry inside a cloth) are refused.",
+      "Renames a cloth/tapestry (its router chat retitles with it), moves it under a new parent (null = top level; the new parent's border grows to wrap it), and/or sets its list-row width percent (35-100), its grid tile span in the 3-wide chats grid (1x1 = one square tile, 0.5x0.5 = quarter-cell condensed form), its nested miniature span inside its parent (nestedW/nestedH 0.5-3 in half steps, 1 = one tile; null nestedH = height fits contents), or whether the quarter-cell form shows a dot per thread (threadDots). Optional gridOrder (curated items:chat-grid keys) is written in the same commit, so dragging a cloth out of a tapestry places it at the dragged slot atomically. Cycles and kind violations (tapestry inside a cloth) are refused.",
     request: z.object({
       id: z.number().int(),
       name: z.string().trim().min(1).max(80).optional(),
       parentId: z.number().int().nullable().optional(),
+      gridOrder: gridOrderArg,
       width: z.number().int().min(35).max(100).optional(),
       tileW: z.number().min(0.5).max(4).multipleOf(0.5).optional(),
       tileH: z.number().min(0.5).max(3).multipleOf(0.5).optional(),
       nestedW: z.number().min(0.5).max(3).multipleOf(0.5).nullable().optional(),
       nestedH: z.number().min(0.5).max(3).multipleOf(0.5).nullable().optional(),
+      threadDots: z.boolean().optional(),
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -8725,6 +8826,7 @@ export const Actions = {
       const all = await db.select().from(schema.cloths);
       const cloth = all.find((c) => c.id === args.id);
       if (!cloth) throw new Error("That cloth/tapestry no longer exists.");
+      assertChatGridOrder(args.gridOrder);
       if (args.parentId !== undefined && args.parentId !== null) {
         const parent = all.find((c) => c.id === args.parentId);
         if (!parent) throw new Error("That parent cloth/tapestry no longer exists.");
@@ -8750,6 +8852,9 @@ export const Actions = {
           ...(args.tileH !== undefined ? { tileH: args.tileH } : {}),
           ...(args.nestedW !== undefined ? { nestedW: args.nestedW } : {}),
           ...(args.nestedH !== undefined ? { nestedH: args.nestedH } : {}),
+          ...(args.threadDots !== undefined
+            ? { threadDots: args.threadDots ? 1 : 0 }
+            : {}),
           updatedAt: new Date(),
         })
         .where(eq(schema.cloths.id, args.id));
@@ -8768,6 +8873,16 @@ export const Actions = {
             .where(eq(schema.nodes.id, router.id));
         }
       }
+      // Nested into a new parent: its border grows to wrap this
+      // cloth (unless the parent is quarter-cell condensed).
+      if (
+        args.parentId !== undefined &&
+        args.parentId !== null &&
+        args.parentId !== cloth.parentId
+      ) {
+        await fitClothBorder(ctx, args.parentId);
+      }
+      await writeChatGridOrder(ctx, args.gridOrder);
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -8820,10 +8935,11 @@ export const Actions = {
 
   assignThreadCloth: defineAction({
     description:
-      "Files a thread into a cloth (clothId) or ungroups it (null). One cloth per thread, so cloth counts always agree with the thread list.",
+      "Files a thread into a cloth (clothId; the cloth's border grows to wrap its threads unless it is quarter-cell condensed) or ungroups it (null). One cloth per thread, so cloth counts always agree with the thread list. Optional gridOrder (curated items:chat-grid keys) is written in the same commit, so dragging a thread out of a cloth places it at the dragged slot atomically.",
     request: z.object({
       nodeId: z.number().int(),
       clothId: z.number().int().nullable(),
+      gridOrder: gridOrderArg,
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -8834,6 +8950,7 @@ export const Actions = {
         .where(eq(schema.nodes.id, args.nodeId))
         .limit(1);
       if (!thread || thread.kind !== "chat") throw new Error("That thread no longer exists.");
+      assertChatGridOrder(args.gridOrder);
       if (loomTierOf(thread) !== null) {
         throw new Error("Router chats aren't filed into cloths — drag the loom onto a cloth or tapestry to make (or open) that group's router instead.");
       }
@@ -8849,6 +8966,8 @@ export const Actions = {
         }
       }
       await patchNodeMeta(ctx, args.nodeId, { clothId: args.clothId });
+      if (args.clothId !== null) await fitClothBorder(ctx, args.clothId);
+      await writeChatGridOrder(ctx, args.gridOrder);
       ctx.invalidateQueries();
       return { ok: true };
     },

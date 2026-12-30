@@ -148,6 +148,13 @@
       "when": 1798575228427,
       "tag": "0021_nested_cloth_thread_sizes",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1798634963677,
+      "tag": "0022_cloth_border_model_thread_dots",
+      "breakpoints": true
     }
   ]
 }

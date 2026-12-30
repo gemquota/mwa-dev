@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Archive,
@@ -12,18 +19,24 @@ import {
   Copy,
   CornerUpRight,
   GitBranch,
+  Github,
   GripVertical,
   Hammer,
   HelpCircle,
   Info,
   Link2,
+  Menu,
   MessageCircle,
+  Move,
   PanelRight,
   Pin,
   Plus,
   RefreshCw,
   MoreHorizontal,
+  Search,
   Send,
+  Settings,
+  SlidersHorizontal,
   Unlink,
   Users,
   X,
@@ -43,6 +56,7 @@ const FIELDS = actionFields<typeof Actions>();
 import {
   Chip,
   EmptyState,
+  Sheet,
   agentCommunicaeEnabled,
   chatSyncHeadline,
   gatedFetch,
@@ -60,10 +74,13 @@ import {
   rowWidth,
   metaStr,
   nodeDisplayTitle,
+  popAnchorFrom,
+  popCenterX,
   primaryBtn,
   timeAgo,
   useHub,
   type Node,
+  type PopAnchor,
 } from "./shared";
 
 export { isLinkedChat, isMainChat } from "./shared";
@@ -72,9 +89,11 @@ import {
   NodeTile,
   TileGrid,
   ViewToggle,
+  inCentreZone,
   useNodeTileActions,
   useViewMode,
   type DragChip,
+  type ViewMode,
 } from "./tiles";
 import { ReorderableList, ReorderableModules } from "./layout";
 import { WorkItemCard, type WorkItem } from "./work";
@@ -83,9 +102,12 @@ import {
   ClothFullscreen,
   ClothSettingsSheet,
   ClothTile,
+  ExtractDragContext,
   LoomIconButton,
   LoomPanel,
   RecipientsBar,
+  clothBorderStyle,
+  clothIsEmpty,
   omniloomNode,
   clothTree,
   descendantClothIds,
@@ -93,6 +115,9 @@ import {
   useOpenRouter,
   usePendingClothSettings,
   type Cloth,
+  type ExtractDragHandlers,
+  type ExtractDragInfo,
+  type ExtractDragMode,
 } from "./threading";
 
 export { WorkStatusChip } from "./work";
@@ -470,9 +495,15 @@ export function ChatSortControl({
         <div
           role="menu"
           aria-label="Sort threads by"
-          className={`absolute top-full z-40 mt-1.5 w-56 max-w-[80vw] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--raised)] p-1 shadow-xl ${
+          className={`popdown-in absolute top-full z-40 mt-1.5 w-56 max-w-[80vw] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--raised)] p-1 shadow-xl ${
             align === "right" ? "right-0" : "left-0"
           }`}
+          style={
+            {
+              "--pop-x": align === "right" ? "calc(100% - 6rem)" : "3rem",
+              "--pop-radius": "var(--radius)",
+            } as CSSProperties
+          }
         >
           {CHAT_SORT_OPTIONS.map((opt) => {
             const selected = opt.mode === sort.mode;
@@ -1313,13 +1344,29 @@ function ChatSidebar({
 // ------------------------------------------------------------ chat list
 
 // One chats list/grid: threads, cloths and tapestries are all
-// entries in it. The loom itself sits above the grid as just the
-// 🧶 icon, next to the icon-only Sync threads button (2026-12-30:
-// buried in the grid below the old sync card, it read as not
-// there). Dragging the loom (or any router tile) onto a
+// entries in it. Dragging the loom (or any router tile) onto a
 // cloth/tapestry makes/opens that group's router chat; tapping
 // it opens the Omniloom megarouter. Scoped looms and superlooms
 // list as the router chats they are.
+//
+// One header row total (2026-12-30): [☰] Threads [🔍][⊟][🧶][↻][🤖][🐙][⋯]
+// in a 48px sticky row with 36px targets, replacing the global
+// bar + toolbar (search / view toggle / + New thread / sidebar) +
+// filter row + sync row + help wall + Arrange/Reorganise rows
+// that burned ~40% of the phone screen before the first card.
+// 🔍 expands thread search across the row; ⊟ opens the view &
+// filter sheet (show / sort / grid-list / split sidebar /
+// arrange); 🧶 is the Omniloom, drag-to-file as before; ↻ carries
+// a failed/blocked badge and opens the sync breakdown sheet
+// (Sync now lives there); 🤖 agent communicae (Gang ↔ Nyx) and
+// 🐙 GitHub sync sit back on this main top bar, mirroring the
+// global bar's order; ⋯ holds exactly three: Reorganise, About
+// (the old help wall) and Settings — no search-everything entry.
+// Every pop-out off this row (⊟ / ↻ / ⋯ / About, and the 🐙 sync
+// drawer) expands from the right side at the top, downward from
+// the button itself — anchored under it, never a bottom sheet.
+// Creating stays on the floating
+// bottom-right pill — no duplicate + New thread here.
 type ChatGridItem =
   | {
       id: number;
@@ -1329,8 +1376,18 @@ type ChatGridItem =
       cloth: Cloth;
       depth: number;
       parentName: string;
+      /** Extract-out preview slot: the live place a cloth being
+       *  dragged out of its parent will land. */
+      preview?: boolean;
     }
-  | { id: number; w: number; h: number; kind: "chat"; node: Node };
+  | {
+      id: number;
+      w: number;
+      h: number;
+      kind: "chat";
+      node: Node;
+      preview?: boolean;
+    };
 
 function chatGridKey(item: ChatGridItem): string {
   return item.kind === "cloth"
@@ -1350,8 +1407,21 @@ function ChatList({
   const [archiveFilter, setArchiveFilter] = useState<"active" | "archived" | "all">("active");
   const [view, setView] = useViewMode("chat", "list");
   const [sort, setSort] = useChatSort();
-  // Sync info lives behind the circled ? right of the sync icon.
-  const [syncInfoOpen, setSyncInfoOpen] = useState(false);
+  // One-row header state: expanding search + the ⊟ / ↻ / ⋯ / ?
+  // sheets. Arrange is entered from a sheet via this signal.
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [viewSheetOpen, setViewSheetOpen] = useState(false);
+  const [syncSheetOpen, setSyncSheetOpen] = useState(false);
+  const [moreSheetOpen, setMoreSheetOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  // Each pop-out hangs from the button that opened it: captured
+  // at tap time, the panel anchors top-right under that button
+  // and expands downward from it (2026-12-30) — no bottom sheets
+  // off this row. About reuses the ⋯ anchor it was reached from.
+  const [viewAnchor, setViewAnchor] = useState<PopAnchor | null>(null);
+  const [syncAnchor, setSyncAnchor] = useState<PopAnchor | null>(null);
+  const [moreAnchor, setMoreAnchor] = useState<PopAnchor | null>(null);
+  const [arrangeSignal, setArrangeSignal] = useState(0);
   // Handoff panel toggle for the not-synced-yet Main Chat slot only.
   // A synced Main Chat is a normal chat in the grid below.
   const [mainPanelOpen, setMainPanelOpen] = useState(false);
@@ -1383,7 +1453,7 @@ function ChatList({
   const openRouter = useOpenRouter();
   // Dragging a thread onto a cloth files it there.
   const assignCloth = useMutation({
-    mutationFn: (args: { nodeId: number; clothId: number }) =>
+    mutationFn: (args: { nodeId: number; clothId: number | null }) =>
       api.assignThreadCloth(args),
     onSuccess: () => hub.refresh(),
     onError: (e) =>
@@ -1469,19 +1539,29 @@ function ChatList({
     };
     return { id: node.id, ...size, kind: "chat", node };
   };
-  const clothItem = (entry: (typeof clothEntries)[number]): ChatGridItem => ({
-    id: -entry.cloth.id,
-    // 3-wide grid units: 1 is the standard width, 0.5 is half
-    // that again (the new floor). A never-resized cloth tile is
-    // 2x1.5 (migration 0021 made the old floor explicit), but it
-    // can now shrink below it like everything else.
-    w: Math.min(4, Math.max(0.5, Math.round((entry.cloth.tileW || 2) * 2) / 2)),
-    h: Math.min(3, Math.max(0.5, Math.round((entry.cloth.tileH || 1.5) * 2) / 2)),
-    kind: "cloth",
-    cloth: entry.cloth,
-    depth: entry.depth,
-    parentName: entry.parentName,
-  });
+  const clothItem = (entry: (typeof clothEntries)[number]): ChatGridItem => {
+    // Border model: 1 is one square tile, 0.5 a quarter cell.
+    // An empty cloth/tapestry defaults to one tile — including
+    // one still carrying the old 2x1.5 default span (migration
+    // 0022 resets those rows; this covers any that slip past).
+    const empty = clothIsEmpty(hub.state, entry.cloth);
+    const oldDefault = entry.cloth.tileW === 2 && entry.cloth.tileH === 1.5;
+    return {
+      id: -entry.cloth.id,
+      w:
+        empty && oldDefault
+          ? 1
+          : Math.min(4, Math.max(0.5, Math.round((entry.cloth.tileW || 1) * 2) / 2)),
+      h:
+        empty && oldDefault
+          ? 1
+          : Math.min(3, Math.max(0.5, Math.round((entry.cloth.tileH || 1) * 2) / 2)),
+      kind: "cloth",
+      cloth: entry.cloth,
+      depth: entry.depth,
+      parentName: entry.parentName,
+    };
+  };
 
   // Pinned block: Main Chat + pinned chats. Below it,
   // cloths/tapestries and the rest of the chats merge under the
@@ -1552,14 +1632,502 @@ function ChatList({
     return [...pinned, ...rest];
   };
 
+
+  // ------------------------------------------------ extract-out drag
+  //
+  // Dragging a cloth out of a tapestry (or a thread out of a
+  // cloth) moves straight out to the place it is dragged to:
+  // a clone follows the finger, a preview slot opens in this
+  // grid at the dragged place with the other tiles gliding to
+  // make room (TileGrid FLIP), and dropping commits the
+  // unparent + that exact curated slot in one server write.
+  // No interruption mid-drag, no dump at the bottom. Over a
+  // valid new home's centre it nests/files instead; over its
+  // current home's centre it is a no-op; from fullscreen/detail
+  // background it lands beside its old parent.
+  interface ExtractSnapshot {
+    baseItems: ChatGridItem[];
+    previewItem: ChatGridItem;
+    rects: Map<number, { left: number; top: number; right: number; bottom: number }>;
+    pinnedCount: number;
+    gridWidth: number;
+    halfColPx: number;
+    halfRowPx: number;
+    view: ViewMode;
+  }
+  interface ExtractState {
+    info: ExtractDragInfo;
+    x: number;
+    y: number;
+    mode: ExtractDragMode;
+    insertIndex: number | null;
+    dropped: boolean;
+  }
+  const [extract, setExtractState] = useState<ExtractState | null>(null);
+  const extractRef = useRef<ExtractState | null>(null);
+  const extractSnapRef = useRef<ExtractSnapshot | null>(null);
+  const extractCloneRef = useRef<HTMLDivElement | null>(null);
+  const chatGridWrapRef = useRef<HTMLDivElement | null>(null);
+  const tileDragRef = useRef<{
+    item: ChatGridItem;
+    mode: "nest" | "insert" | "home";
+    at: number;
+  } | null>(null);
+  const setExtract = (next: ExtractState | null) => {
+    extractRef.current = next;
+    setExtractState(next);
+  };
+  const latestRef = useRef({
+    gridItems,
+    all,
+    cloths: hub.state.cloths,
+    view,
+    hub,
+    setSort,
+    chatItem,
+    clothItem,
+  });
+  latestRef.current = {
+    gridItems,
+    all,
+    cloths: hub.state.cloths,
+    view,
+    hub,
+    setSort,
+    chatItem,
+    clothItem,
+  };
+
+  // Persist a displayed grid order as the curated order,
+  // splicing the visible subset into the full mixed order so
+  // filtered-out entries keep their places. With moveOut, the
+  // unparent and the grid order commit in one server write, so
+  // the item lands at its dragged slot and never flashes at
+  // the bottom first.
+  const persistDisplayOrder = (
+    display: ChatGridItem[],
+    moveOut?: ExtractDragInfo,
+  ) => {
+    const latest = latestRef.current;
+    latest.setSort({ mode: "curated", dir: "az" });
+    const displayKeys = display.map(chatGridKey);
+    const fullKeys = [
+      ...sortChats(
+        latest.all.filter((c) => loomTierOf(c) !== "omniloom"),
+        { mode: "curated", dir: "az" },
+      ).map((c) => `chat:${c.id}`),
+      ...clothTree(latest.cloths).map(({ cloth }) => `cloth:${cloth.id}`),
+    ];
+    const subset = new Set(displayKeys);
+    let i = 0;
+    const gridOrder = fullKeys.map((key) =>
+      subset.has(key) ? (displayKeys[i++] ?? key) : key,
+    );
+    // Keep the chats' manual + drawer orders in step with the
+    // chat subset of the arrangement.
+    const displayChats = pinBlockIds(
+      display.filter((d) => d.kind === "chat").map((d) => d.node.id),
+      latest.all,
+    );
+    const fullChats = sortChats(latest.all, {
+      mode: "curated",
+      dir: "az",
+    }).map((c) => c.id);
+    const chatSubset = new Set(displayChats);
+    let j = 0;
+    const nextChats = pinBlockIds(
+      fullChats.map((id) =>
+        chatSubset.has(id) ? (displayChats[j++] ?? id) : id,
+      ),
+      latest.all,
+    );
+    const move = moveOut
+      ? moveOut.kind === "cloth" && moveOut.cloth
+        ? api.updateCloth({
+            id: moveOut.cloth.id,
+            parentId: null,
+            gridOrder,
+          })
+        : moveOut.thread
+          ? api.assignThreadCloth({
+              nodeId: moveOut.thread.id,
+              clothId: null,
+              gridOrder,
+            })
+          : api.setLayoutOrder({ group: "items:chat-grid", ids: gridOrder })
+      : api.setLayoutOrder({ group: "items:chat-grid", ids: gridOrder });
+    void move
+      .then(() => api.reorderNodes({ ids: nextChats }))
+      .then(() => api.reorderDrawerChats({ ids: nextChats }))
+      .then(() => {
+        if (moveOut) {
+          latest.hub.notice(
+            moveOut.kind === "cloth"
+              ? `“${moveOut.label}” moved out to the top level.`
+              : `“${moveOut.label}” moved out to Threads.`,
+          );
+        }
+        latest.hub.refresh();
+      })
+      .catch((e: unknown) => {
+        setExtract(null);
+        extractSnapRef.current = null;
+        latest.hub.notice(
+          e instanceof Error ? e.message : "Moving out failed.",
+        );
+      });
+  };
+
+  const extractInsertIndex = (
+    snap: ExtractSnapshot,
+    x: number,
+    y: number,
+  ): number => {
+    const docX = x + window.scrollX;
+    const docY = y + window.scrollY;
+    let index = snap.baseItems.length;
+    for (let i = 0; i < snap.baseItems.length; i++) {
+      const item = snap.baseItems[i];
+      const rect = item ? snap.rects.get(item.id) : undefined;
+      if (!rect) continue;
+      if (snap.view === "list") {
+        if (docY < (rect.top + rect.bottom) / 2) {
+          index = i;
+          break;
+        }
+      } else if (
+        docY < rect.top ||
+        (docY <= rect.bottom && docX < (rect.left + rect.right) / 2)
+      ) {
+        index = i;
+        break;
+      }
+    }
+    return Math.min(
+      snap.baseItems.length,
+      Math.max(snap.pinnedCount, index),
+    );
+  };
+
+  const extractHandlers: ExtractDragHandlers = {
+    onStart: (info, x, y) => {
+      const latest = latestRef.current;
+      const key =
+        info.kind === "cloth" && info.cloth
+          ? `cloth:${info.cloth.id}`
+          : info.thread
+            ? `chat:${info.thread.id}`
+            : "";
+      const baseItems = latest.gridItems.filter(
+        (item) => chatGridKey(item) !== key,
+      );
+      const previewItem: ChatGridItem =
+        info.kind === "cloth" && info.cloth
+          ? {
+              ...latest.clothItem({
+                cloth: info.cloth,
+                depth: 0,
+                parentName: "",
+              }),
+              id: -1000000 - info.cloth.id,
+              preview: true,
+            }
+          : info.thread
+            ? {
+                ...latest.chatItem(info.thread),
+                id: -2000000 - info.thread.id,
+                preview: true,
+              }
+            : (baseItems[0] as ChatGridItem);
+      const wrap = chatGridWrapRef.current;
+      const root = wrap?.querySelector<HTMLElement>("[data-grid-root]");
+      const rects = new Map<
+        number,
+        { left: number; top: number; right: number; bottom: number }
+      >();
+      for (const item of baseItems) {
+        const el = wrap?.querySelector<HTMLElement>(
+          `[data-tile-id="${item.id}"]`,
+        );
+        if (!el) continue;
+        const r = el.getBoundingClientRect();
+        rects.set(item.id, {
+          left: r.left + window.scrollX,
+          top: r.top + window.scrollY,
+          right: r.right + window.scrollX,
+          bottom: r.bottom + window.scrollY,
+        });
+      }
+      const gridWidth = root?.clientWidth ?? window.innerWidth;
+      const cols =
+        root && latest.view === "grid"
+          ? getComputedStyle(root).gridTemplateColumns.split(" ").length
+          : 6;
+      const firstRect = baseItems
+        .map((item) => rects.get(item.id))
+        .find((r) => r !== undefined);
+      const firstItem = baseItems.find((item) => rects.has(item.id));
+      extractSnapRef.current = {
+        baseItems,
+        previewItem,
+        rects,
+        pinnedCount: baseItems.filter(
+          (item) => item.kind === "chat" && chatPinRank(item.node) < 2,
+        ).length,
+        gridWidth,
+        halfColPx: gridWidth / Math.max(1, cols),
+        halfRowPx:
+          firstRect && firstItem
+            ? (firstRect.bottom - firstRect.top) / Math.max(1, firstItem.h * 2)
+            : 66,
+        view: latest.view,
+      };
+      setExtract({ info, x, y, mode: "home", insertIndex: null, dropped: false });
+    },
+    onMove: (info, x, y) => {
+      const snap = extractSnapRef.current;
+      const stack = document.elementsFromPoint(x, y);
+      const inFullscreen = stack.some((el) =>
+        el.closest('[data-ungroup-drop][role="dialog"]'),
+      );
+      let clothEl: HTMLElement | null = null;
+      for (const el of stack) {
+        const candidate = el.closest<HTMLElement>("[data-cloth-drop-id]");
+        if (!candidate) continue;
+        // The dragged miniature and everything inside it are
+        // not drop targets; the parent behind it is.
+        if (
+          info.sourceEl &&
+          (candidate === info.sourceEl || info.sourceEl.contains(candidate))
+        ) {
+          continue;
+        }
+        clothEl = candidate;
+        break;
+      }
+      const clothId = clothEl ? Number(clothEl.dataset.clothDropId) : NaN;
+      let mode: ExtractDragMode;
+      let highlight: HTMLElement | null = null;
+      // Still over the dragged miniature itself: home, whatever
+      // zone of the parent that is — the preview slot only opens
+      // once the finger actually moves out of it, so the parent
+      // never shifts under the finger mid-gesture.
+      const sourceRect = info.sourceEl?.getBoundingClientRect();
+      const overSource =
+        sourceRect !== undefined &&
+        x >= sourceRect.left &&
+        x <= sourceRect.right &&
+        y >= sourceRect.top &&
+        y <= sourceRect.bottom;
+      if (overSource && !inFullscreen) {
+        mode = "home";
+        highlight =
+          clothEl && clothId === info.homeClothId ? clothEl : null;
+      } else if (inFullscreen) {
+        if (clothEl && info.validClothIds.has(clothId)) {
+          mode = "nest";
+          highlight = clothEl;
+        } else {
+          mode = info.homeClothId !== null ? "fallback" : "home";
+        }
+      } else if (
+        clothEl &&
+        clothId === info.homeClothId &&
+        inCentreZone(clothEl, x, y)
+      ) {
+        mode = "home";
+        highlight = clothEl;
+      } else if (
+        clothEl &&
+        info.validClothIds.has(clothId) &&
+        inCentreZone(clothEl, x, y)
+      ) {
+        mode = "nest";
+        highlight = clothEl;
+      } else {
+        // Cloth edges, thread tiles, grid background and beyond
+        // the grid all slot in at the dragged place — except a
+        // drop on the detail panel the item was dragged from,
+        // which keeps the old move-out-beside-parent meaning.
+        const detailEl = stack
+          .map((el) => el.closest<HTMLElement>("[data-ungroup-drop]"))
+          .find((el) => el !== null && !el.hasAttribute("role"));
+        const sourceDetail = info.sourceEl?.closest("[data-ungroup-drop]");
+        const overTile = stack.some((el) => el.closest("[data-tile-id]"));
+        mode =
+          detailEl && sourceDetail && detailEl === sourceDetail && !overTile
+            ? "fallback"
+            : "insert";
+      }
+      // A pinned/Main thread stays in the pinned block wherever
+      // it is dropped; no slot preview promises otherwise.
+      if (
+        mode === "insert" &&
+        info.thread &&
+        chatPinRank(info.thread) < 2
+      ) {
+        mode = "fallback";
+      }
+      const insertIndex =
+        mode === "insert" && snap ? extractInsertIndex(snap, x, y) : null;
+      const prev = extractRef.current;
+      if (
+        !prev ||
+        prev.info !== info ||
+        prev.mode !== mode ||
+        prev.insertIndex !== insertIndex
+      ) {
+        setExtract({ info, x, y, mode, insertIndex, dropped: false });
+      } else if (extractCloneRef.current) {
+        // Clone follows the finger without re-rendering the grid.
+        extractCloneRef.current.style.left = `${x}px`;
+        extractCloneRef.current.style.top = `${y}px`;
+      }
+      return { mode, highlight };
+    },
+    onDrop: (info, x, y, mode) => {
+      if (mode === "home" || mode === "nest") return true;
+      const snap = extractSnapRef.current;
+      if (!snap) return false;
+      const realItem: ChatGridItem =
+        snap.previewItem.kind === "cloth"
+          ? { ...snap.previewItem, id: -snap.previewItem.cloth.id, preview: false }
+          : { ...snap.previewItem, id: snap.previewItem.node.id, preview: false };
+      let display: ChatGridItem[];
+      if (mode === "insert") {
+        const index =
+          extractRef.current?.insertIndex ??
+          extractInsertIndex(snap, x, y);
+        display = [
+          ...snap.baseItems.slice(0, index),
+          realItem,
+          ...snap.baseItems.slice(index),
+        ];
+      } else {
+        // Fallback: beside its old parent (or the nearest
+        // ancestor shown at the top level), never the bottom.
+        const latest = latestRef.current;
+        let ancestorId = info.homeClothId;
+        let at = -1;
+        while (ancestorId !== null && at < 0) {
+          at = snap.baseItems.findIndex(
+            (item) => item.kind === "cloth" && item.cloth.id === ancestorId,
+          );
+          if (at < 0) {
+            ancestorId =
+              latest.cloths.find((c) => c.id === ancestorId)?.parentId ??
+              null;
+          }
+        }
+        const index = at >= 0 ? at + 1 : snap.pinnedCount;
+        display = [
+          ...snap.baseItems.slice(0, index),
+          realItem,
+          ...snap.baseItems.slice(index),
+        ];
+      }
+      // Keep the preview slot landed until the refreshed state
+      // shows the real tile there — no gap, no flash elsewhere.
+      const prev = extractRef.current;
+      if (prev) setExtract({ ...prev, dropped: true });
+      window.setTimeout(() => {
+        if (extractRef.current?.info === info) {
+          setExtract(null);
+          extractSnapRef.current = null;
+        }
+      }, 5000);
+      persistDisplayOrder(display, info);
+      return true;
+    },
+    onEnd: () => {
+      if (extractRef.current?.dropped) return;
+      setExtract(null);
+      extractSnapRef.current = null;
+    },
+  };
+
+  // The dropped preview clears once refreshed state shows the
+  // item at the top level (its real tile takes the slot).
+  useEffect(() => {
+    if (!extract?.dropped) return;
+    const { info } = extract;
+    const landed =
+      info.kind === "cloth" && info.cloth
+        ? hub.state.cloths.find((c) => c.id === info.cloth?.id)
+            ?.parentId === null
+        : info.thread
+          ? !metaNum(
+              hub.state.nodes.find((n) => n.id === info.thread?.id) ??
+                info.thread,
+              "clothId",
+            )
+          : true;
+    if (landed) {
+      setExtract(null);
+      extractSnapRef.current = null;
+    }
+    // setExtract is a stable local wrapper over refs/state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [extract, hub.state]);
+
+  const displayItems: ChatGridItem[] =
+    extract &&
+    extract.mode === "insert" &&
+    extract.insertIndex !== null &&
+    extractSnapRef.current
+      ? [
+          ...extractSnapRef.current.baseItems.slice(0, extract.insertIndex),
+          extractSnapRef.current.previewItem,
+          ...extractSnapRef.current.baseItems.slice(extract.insertIndex),
+        ]
+      : gridItems;
+
   const archiveOptions = [
     ["active", "Active"],
     ["archived", `Archived (${all.filter((c) => c.archived).length})`],
     ["all", "All incl. archived"],
   ] as const;
 
+  // Sync badge: red failed count wins, else amber blocked, else a
+  // syncing dot. The full breakdown lives in the ↻ sheet.
+  const sync = hub.state.sync;
+  const syncFailed = sync.chatSyncFailed + sync.failedOutbound;
+  const syncBadge =
+    syncFailed > 0
+      ? { count: syncFailed, background: "#b3261e" }
+      : sync.chatSyncBlocked > 0
+        ? { count: sync.chatSyncBlocked, background: "#b45309" }
+        : null;
+  const syncing =
+    syncAll.isPending || sync.chatSyncActive > 0 || Boolean(sync.chatSyncPendingAt);
+
+  const flipSort = () =>
+    setSort({ mode: sort.mode, dir: sort.dir === "az" ? "za" : "az" });
+  const pickSort = (mode: ChatSortMode) => {
+    if (mode === sort.mode) {
+      flipSort();
+    } else {
+      const opt = CHAT_SORT_OPTIONS.find((o) => o.mode === mode);
+      setSort({ mode, dir: opt?.natural ?? "az" });
+    }
+  };
+  const startArrange = () => {
+    setViewSheetOpen(false);
+    setMoreSheetOpen(false);
+    setArrangeSignal((s) => s + 1);
+  };
+
+  // 34px targets: eight icons plus the Threads title only fit a
+  // 390px row at this size (36px truncated the title to "Thr…").
+  const headerBtn =
+    "relative grid h-[34px] w-[34px] shrink-0 place-items-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text)]";
+  const sheetLabel =
+    "mb-1.5 text-xs font-semibold uppercase tracking-wide text-[var(--dim)]";
+  const sheetRow =
+    "flex w-full items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--raised)] px-3 py-2.5 text-left text-sm font-medium text-[var(--text)] disabled:opacity-50";
+
   return (
-    <>
+    <ExtractDragContext.Provider value={extractHandlers}>
     {/* Fullscreen first in DOM order: its back/◀/▶ controls lead
         the tab order while it covers the list. */}
     {fullscreenCloth && (
@@ -1574,225 +2142,521 @@ function ChatList({
         onChip={setChip}
       />
     )}
-    <ReorderableModules
-      group="modules:chat-list"
-      label="Threads"
-      className="flex flex-col gap-3"
-      modules={[
-        {
-          id: "toolbar",
-          label: "Toolbar",
-          node: (
-            <ReorderableList
-              group="items:chat-list-toolbar"
-              label="Thread toolbar"
-              items={["search", "view", "new", "threads"]}
-              getId={(id) => id}
-              getLabel={(id) => id}
-              className="flex flex-wrap items-center gap-2"
-              moveButtons={false}
-              renderItem={(id) =>
-                id === "search" ? (
-        <input
-          aria-label="Search threads, cloths and tapestries"
-          placeholder="Search threads, cloths, tapestries…"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          className="h-10 w-[min(16rem,70vw)] rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-base text-[var(--text)] outline-none focus:border-[var(--accent)]"
-        />
-                ) : id === "view" ? (
-                  <ViewToggle view={view} onChange={setView} label="Threads" />
-                ) : id === "new" ? (
-        <button
-          type="button"
-          aria-label="New thread"
-          className="flex h-10 items-center gap-1 rounded-full bg-[var(--accent)] px-4 text-sm font-semibold text-[var(--on-accent)]"
-          onClick={() => hub.createIn("chat")}
-        >
-          <Plus size={16} /> New thread
-        </button>
-                ) : (
-        <button
-          type="button"
-          aria-label="Open thread sidebar"
-          aria-expanded={sidebarOpen}
-          aria-controls="muse-threads-drawer"
-          title="Threads"
-          className="grid h-10 w-10 shrink-0 place-items-center rounded-full border border-[var(--border)] text-[var(--text)] lg:hidden"
-          onClick={onOpenSidebar}
-        >
-          <PanelRight size={18} aria-hidden />
-        </button>
-                )
-              }
-            />
-          ),
-        },
-        {
-          id: "filters",
-          label: "Filters",
-          node: (
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span role="group" aria-label="Filter chats by archived">
-          <ReorderableList
-            group="items:chat-archive-filters"
-            label="Archive filters"
-            items={[...archiveOptions]}
-            getId={([value]) => value}
-            getLabel={([, label]) => label}
-            className="flex flex-wrap gap-1.5"
-            moveButtons={false}
-            renderItem={([value, label]) => (
+    {/* The one row. Yields while search-everything is open: the
+        global bar shows then, so there is still exactly one row. */}
+    {!hub.globalSearchOpen && (
+      <header className="sticky top-0 z-30 -mx-4 bg-[var(--bg)]/95 px-2 pt-safe backdrop-blur">
+        <div className="flex h-12 items-center gap-0.5">
+          {searchOpen ? (
+            <form
+              role="search"
+              className="flex min-w-0 flex-1 items-center gap-1"
+              onSubmit={(e) => {
+                e.preventDefault();
+                setSearchOpen(false);
+              }}
+            >
+              <div className="relative min-w-0 flex-1">
+                <Search
+                  size={16}
+                  aria-hidden
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--dim)]"
+                />
+                <input
+                  autoFocus
+                  aria-label="Search threads, cloths and tapestries"
+                  placeholder="Search threads, cloths, tapestries…"
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") setSearchOpen(false);
+                  }}
+                  enterKeyHint="search"
+                  className="h-9 w-full rounded-full border border-[var(--accent)] bg-[var(--surface)] pl-9 pr-3 text-base text-[var(--text)] outline-none"
+                />
+              </div>
               <button
                 type="button"
-                aria-label={`Show ${label.toLowerCase()} threads`}
-                aria-pressed={archiveFilter === value}
-                className={`rounded-full px-3 py-1 text-xs font-medium ${
-                  archiveFilter === value
-                    ? "bg-[var(--text)] text-[var(--bg)]"
-                    : "border border-[var(--border)] text-[var(--dim)]"
-                }`}
-                onClick={() => setArchiveFilter(value)}
+                aria-label="Close search and clear filter"
+                title="Close search"
+                className={headerBtn}
+                onClick={() => {
+                  setFilter("");
+                  setSearchOpen(false);
+                }}
               >
-                {label}
+                <X size={16} aria-hidden />
               </button>
-            )}
-          />
-        </span>
-        <span className="ml-auto flex items-center gap-2">
-          <span className="text-xs text-[var(--dim)]">{chatSortLabel(sort)}</span>
-          <ChatSortControl sort={sort} onChange={setSort} align="right" />
-        </span>
-      </div>
-          ),
-        },
-        {
-          id: "sync",
-          label: "Loom and two-way sync",
-          node: (
-      <div>
-        {/* Just the icons, side by side: 🧶 loom (tap = Omniloom,
-            drag onto a cloth/tapestry = its loom/superloom), then
-            Sync threads as the bare refresh icon next to it. */}
-        <div className="flex flex-wrap items-center gap-2">
-          <LoomIconButton
-            clothId={null}
-            active={Boolean(omni)}
-            size={40}
-            onChip={setChip}
-            label={
-              omni
-                ? "Open the Omniloom megarouter"
-                : "Open the Omniloom megarouter (creates it)"
-            }
-          />
+            </form>
+          ) : (
+            <>
+              <button
+                type="button"
+                aria-label="Open main menu"
+                aria-controls="muse-main-drawer"
+                title="Main menu"
+                className={headerBtn}
+                onClick={hub.openDrawer}
+              >
+                <Menu size={18} aria-hidden />
+              </button>
+              <h1 className="font-display min-w-0 shrink truncate pl-1 text-base font-extrabold text-[var(--text)] sm:text-lg">
+                Threads
+              </h1>
+              <div className="min-w-0 flex-1" aria-hidden />
+              <button
+                type="button"
+                aria-label={
+                  filter.trim()
+                    ? `Search threads, cloths and tapestries — currently filtering “${filter.trim()}”. Expand search`
+                    : "Search threads, cloths and tapestries"
+                }
+                aria-expanded={false}
+                title="Search"
+                className={headerBtn}
+                onClick={() => setSearchOpen(true)}
+              >
+                <Search size={17} aria-hidden />
+                {filter.trim() && (
+                  <span
+                    aria-hidden
+                    className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--bg)]"
+                    style={{ background: "var(--accent)" }}
+                  />
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label="View and filter threads"
+                aria-haspopup="dialog"
+                aria-expanded={viewSheetOpen}
+                title="View & filter"
+                className={headerBtn}
+                onClick={(e) => {
+                  setViewAnchor(popAnchorFrom(e.currentTarget));
+                  setViewSheetOpen(true);
+                }}
+              >
+                <SlidersHorizontal size={17} aria-hidden />
+                {archiveFilter !== "active" && (
+                  <span
+                    aria-hidden
+                    className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--bg)]"
+                    style={{ background: "var(--accent)" }}
+                  />
+                )}
+              </button>
+              <LoomIconButton
+                clothId={null}
+                active={Boolean(omni)}
+                size={34}
+                onChip={setChip}
+                label={
+                  omni
+                    ? "Open the Omniloom megarouter"
+                    : "Open the Omniloom megarouter (creates it)"
+                }
+              />
+              <button
+                type="button"
+                aria-label={`Sync threads — ${chatSyncHeadline(hub.state)}. Open sync breakdown`}
+                aria-haspopup="dialog"
+                aria-expanded={syncSheetOpen}
+                title="Sync threads"
+                className={headerBtn}
+                onClick={(e) => {
+                  setSyncAnchor(popAnchorFrom(e.currentTarget));
+                  setSyncSheetOpen(true);
+                }}
+              >
+                <RefreshCw
+                  size={17}
+                  aria-hidden
+                  className={syncAll.isPending ? "pending-dot" : undefined}
+                />
+                {syncBadge ? (
+                  <span
+                    aria-hidden
+                    className="font-mono2 absolute -right-1 -top-1 grid h-4 min-w-4 place-items-center rounded-full px-0.5 text-[10px] font-bold text-white"
+                    style={{ background: syncBadge.background }}
+                  >
+                    {syncBadge.count}
+                  </span>
+                ) : syncing ? (
+                  <span
+                    aria-hidden
+                    className="pending-dot absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--bg)]"
+                    style={{ background: "var(--teal)" }}
+                  />
+                ) : null}
+              </button>
+              <button
+                type="button"
+                aria-label={`Automatic agent communicae ${hub.agentCommunicaeOn ? "on" : "off"} — open Gang ↔ Nyx agent-only chat`}
+                title={`Automatic agent communicae ${hub.agentCommunicaeOn ? "on" : "off"} — Gang ↔ Nyx`}
+                disabled={hub.agentChatPending}
+                className={`${headerBtn} disabled:opacity-50`}
+                style={{
+                  borderColor: hub.agentCommunicaeOn ? "var(--teal)" : "var(--border)",
+                  color: hub.agentCommunicaeOn ? "var(--teal)" : "var(--dim)",
+                }}
+                onClick={hub.openAgentChat}
+              >
+                <BotMessageSquare
+                  size={17}
+                  aria-hidden
+                  className={hub.agentChatPending ? "pending-dot" : undefined}
+                />
+                <span
+                  aria-hidden
+                  className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--bg)]"
+                  style={{
+                    background: hub.agentCommunicaeOn ? "var(--teal)" : "var(--dim)",
+                  }}
+                />
+              </button>
+              <button
+                type="button"
+                aria-label={`GitHub sync and work queue — open sync drawer${
+                  sync.gangQueueOpen > 0 ? `, ${sync.gangQueueOpen} open` : ", queue empty"
+                }`}
+                title="GitHub sync · Work Queue"
+                className={headerBtn}
+                onClick={(e) => hub.openWorkQueueSync(popCenterX(e.currentTarget))}
+              >
+                <Github size={18} aria-hidden />
+                {sync.gangQueueOpen > 0 && (
+                  <span
+                    aria-hidden
+                    className="font-mono2 absolute -right-1 -top-1 grid h-4 min-w-4 place-items-center rounded-full px-0.5 text-[10px] font-bold text-white"
+                    style={{ background: "#8A6D1F" }}
+                  >
+                    {sync.gangQueueOpen}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label="More thread actions"
+                aria-haspopup="dialog"
+                aria-expanded={moreSheetOpen}
+                title="More"
+                className={headerBtn}
+                onClick={(e) => {
+                  setMoreAnchor(popAnchorFrom(e.currentTarget, 320));
+                  setMoreSheetOpen(true);
+                }}
+              >
+                <MoreHorizontal size={18} aria-hidden />
+              </button>
+            </>
+          )}
+        </div>
+      </header>
+    )}
+
+    {viewSheetOpen && (
+      <Sheet title="View & filter" anchor={viewAnchor} onClose={() => setViewSheetOpen(false)}>
+        <div className="flex flex-col gap-4">
+          <div>
+            <h3 className={sheetLabel}>Show</h3>
+            <div
+              role="group"
+              aria-label="Filter chats by archived"
+              className="flex flex-wrap gap-1.5"
+            >
+              {archiveOptions.map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-label={`Show ${label.toLowerCase()} threads`}
+                  aria-pressed={archiveFilter === value}
+                  className={`rounded-full px-3 py-1.5 text-xs font-medium ${
+                    archiveFilter === value
+                      ? "bg-[var(--text)] text-[var(--bg)]"
+                      : "border border-[var(--border)] text-[var(--dim)]"
+                  }`}
+                  onClick={() => setArchiveFilter(value)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div>
+            <h3 className={sheetLabel}>
+              Sort — {chatSortLabel(sort)} {sort.dir === "az" ? "A>Z" : "Z>A"}
+            </h3>
+            <div className="flex flex-col gap-1.5" role="group" aria-label="Sort threads by">
+              {CHAT_SORT_OPTIONS.map((opt) => {
+                const selected = opt.mode === sort.mode;
+                return (
+                  <button
+                    key={opt.mode}
+                    type="button"
+                    aria-pressed={selected}
+                    aria-label={
+                      selected
+                        ? `${opt.label}, selected. Select again to reverse direction to ${sort.dir === "az" ? "Z>A" : "A>Z"}`
+                        : `Sort threads by ${opt.label}`
+                    }
+                    className={sheetRow}
+                    onClick={() => pickSort(opt.mode)}
+                  >
+                    <span className="flex w-4 shrink-0 justify-center" aria-hidden>
+                      {selected && <Check size={14} />}
+                    </span>
+                    <span className="min-w-0 flex-1">{opt.label}</span>
+                    {selected && (
+                      <span className="font-mono2 shrink-0 text-xs text-[var(--accent)]">
+                        {sort.dir === "az" ? "A>Z" : "Z>A"}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                aria-label={`Reverse sort direction, currently ${sort.dir === "az" ? "A>Z" : "Z>A"}`}
+                className={sheetRow}
+                onClick={flipSort}
+              >
+                <ArrowUpDown size={15} aria-hidden className="shrink-0 text-[var(--dim)]" />
+                <span className="min-w-0 flex-1">Reverse direction</span>
+                <span className="font-mono2 shrink-0 text-xs font-bold text-[var(--accent)]">
+                  {sort.dir === "az" ? "A>Z → Z>A" : "Z>A → A>Z"}
+                </span>
+              </button>
+            </div>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <h3 className={`${sheetLabel} mb-0`}>View</h3>
+            <ViewToggle view={view} onChange={setView} label="Threads" />
+          </div>
+          <button
+            type="button"
+            aria-label="Open thread sidebar"
+            aria-expanded={sidebarOpen}
+            aria-controls="muse-threads-drawer"
+            className={`${sheetRow} lg:hidden`}
+            onClick={() => {
+              setViewSheetOpen(false);
+              onOpenSidebar();
+            }}
+          >
+            <PanelRight size={16} aria-hidden className="shrink-0 text-[var(--dim)]" />
+            <span className="min-w-0 flex-1">Split — threads sidebar</span>
+          </button>
+          <button
+            type="button"
+            aria-label="Reorganise threads, cloths and tapestries: hold the first tile so its move and resize buttons appear"
+            className={sheetRow}
+            onClick={startArrange}
+          >
+            <Move size={16} aria-hidden className="shrink-0 text-[var(--dim)]" />
+            <span className="min-w-0 flex-1">
+              Arrange
+              <span className="block text-xs font-normal text-[var(--dim)]">
+                Long-press any tile to drag it — or tap here to hold the
+                first tile for its move/resize buttons.
+              </span>
+            </span>
+          </button>
+        </div>
+      </Sheet>
+    )}
+
+    {syncSheetOpen && (
+      <Sheet title="Thread sync" anchor={syncAnchor} onClose={() => setSyncSheetOpen(false)}>
+        <div className="flex flex-col gap-3">
+          <p className="text-sm font-semibold text-[var(--text)]">
+            {chatSyncHeadline(hub.state)}
+          </p>
+          <p className="flex items-start gap-2 text-sm text-[var(--text)]">
+            <Link2 size={16} className="mt-0.5 shrink-0" style={{ color: "var(--teal)" }} />
+            <span>
+              <strong>Two-way sync</strong> — {sync.linkedChats} linked thread
+              {sync.linkedChats === 1 ? "" : "s"}, {sync.peerChats} peer
+              thread{sync.peerChats === 1 ? "" : "s"},{" "}
+              {all.filter((c) => !c.archived && !isLinkedChat(c) && !peerOf(c)).length}{" "}
+              local-only
+              {sync.communicaeChats > 0
+                ? `, Gang ↔ Nyx communicae ${sync.communicaeChats} (agent-only, top bar)`
+                : ""}
+              .
+              {sync.failedOutbound > 0
+                ? " Open the thread and tap Retry for failed messages."
+                : ""}
+              {sync.chatDiscoveryPendingAt
+                ? " Checking for new threads…"
+                : sync.chatsSyncedAt
+                  ? ` Thread list checked ${timeAgo(sync.chatsSyncedAt)}${sync.chatsAddedLast ? ` (+${sync.chatsAddedLast} new)` : ""}.`
+                  : ""}
+              {sync.chatSyncPendingAt
+                ? Date.now() - Date.parse(sync.chatSyncPendingAt) >
+                  15 * 60 * 1000
+                  ? ` Thread sync requested ${timeAgo(sync.chatSyncPendingAt)} with no finish yet — sync now to retry.`
+                  : " Thread sync in progress…"
+                : ""}
+            </span>
+          </p>
           <button
             type="button"
             aria-label="Sync threads: sync all linked and peer threads both ways"
-            title={syncAll.isPending ? "Syncing threads…" : "Sync threads"}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] disabled:opacity-50"
+            className={`${primaryBtn} flex w-full items-center justify-center gap-2`}
             disabled={syncAll.isPending}
             onClick={() => syncAll.mutate()}
           >
             <RefreshCw
-              size={20}
+              size={16}
               aria-hidden
               className={syncAll.isPending ? "pending-dot" : undefined}
             />
+            {syncAll.isPending ? "Syncing…" : "Sync threads now"}
+          </button>
+          <p className="text-xs text-[var(--dim)]">
+            A Space can't reach Muse chats or other Muses directly, so your Muse
+            agent bridges: messages you send in a linked/peer thread queue here,
+            the agent delivers them and confirms per message, and replies import
+            back. Sync runs on send, on open, on Sync threads now, and on a schedule.
+            Recipients are picked when a thread starts and can change any time
+            inside it — adding someone queues the thread log for them on joining.
+            A thread started here is local-only until you open it and tap{" "}
+            <strong>Link</strong> — your agent creates a real side chat for it (or
+            attaches an existing one), then messages deliver there two-way.
+          </p>
+        </div>
+      </Sheet>
+    )}
+
+    {moreSheetOpen && (
+      <Sheet title="Threads — more" anchor={moreAnchor} width={320} onClose={() => setMoreSheetOpen(false)}>
+        <div className="flex flex-col gap-1.5">
+          <button
+            type="button"
+            aria-label="Reorganise threads, cloths and tapestries: hold the first tile so its move and resize buttons appear"
+            className={sheetRow}
+            onClick={startArrange}
+          >
+            <ArrowUpDown size={16} aria-hidden className="shrink-0 text-[var(--dim)]" />
+            <span className="min-w-0 flex-1">
+              Reorganise
+              <span className="block text-xs font-normal text-[var(--dim)]">
+                Long-press any tile to drag it — or tap here to hold the
+                first tile for its move/resize buttons
+              </span>
+            </span>
           </button>
           <button
             type="button"
-            aria-label={syncInfoOpen ? "Hide sync info" : "Show sync info"}
-            aria-expanded={syncInfoOpen}
-            title="Sync info"
-            className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-[var(--dim)]"
-            onClick={() => setSyncInfoOpen((v) => !v)}
+            aria-label="About: cloths, tapestries, looms and gestures"
+            className={sheetRow}
+            onClick={() => {
+              setMoreSheetOpen(false);
+              setHelpOpen(true);
+            }}
           >
-            <HelpCircle size={20} aria-hidden />
-          </button>
-          <span className="text-xs text-[var(--dim)]">
-            {chatSyncHeadline(hub.state)}
-          </span>
-        </div>
-        {syncInfoOpen && (
-          <div className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3">
-            <p className="flex items-start gap-2 text-sm text-[var(--text)]">
-              <Link2 size={16} className="mt-0.5 shrink-0" style={{ color: "var(--teal)" }} />
-              <span>
-                <strong>Two-way sync</strong> — {hub.state.sync.linkedChats} linked thread
-                {hub.state.sync.linkedChats === 1 ? "" : "s"}, {hub.state.sync.peerChats} peer
-                thread{hub.state.sync.peerChats === 1 ? "" : "s"},{" "}
-                {all.filter((c) => !c.archived && !isLinkedChat(c) && !peerOf(c)).length}{" "}
-                local-only
-                {hub.state.sync.communicaeChats > 0
-                  ? `, Gang ↔ Nyx communicae ${hub.state.sync.communicaeChats} (agent-only, top-bar)`
-                  : ""}
-                . {chatSyncHeadline(hub.state)}
-                {hub.state.sync.failedOutbound > 0
-                  ? " (open the thread and tap Retry for failed messages)"
-                  : ""}
-                {hub.state.sync.chatDiscoveryPendingAt
-                  ? " · checking for new threads…"
-                  : hub.state.sync.chatsSyncedAt
-                    ? ` · thread list checked ${timeAgo(hub.state.sync.chatsSyncedAt)}${hub.state.sync.chatsAddedLast ? ` (+${hub.state.sync.chatsAddedLast} new)` : ""}`
-                    : ""}
-                {hub.state.sync.chatSyncPendingAt
-                  ? Date.now() - Date.parse(hub.state.sync.chatSyncPendingAt) >
-                    15 * 60 * 1000
-                    ? ` · thread sync requested ${timeAgo(hub.state.sync.chatSyncPendingAt)} with no finish yet — tap the sync icon to retry`
-                    : " · thread sync in progress…"
-                  : ""}
-                .
+            <HelpCircle size={16} aria-hidden className="shrink-0 text-[var(--dim)]" />
+            <span className="min-w-0 flex-1">
+              About
+              <span className="block text-xs font-normal text-[var(--dim)]">
+                Cloths, looms &amp; gestures
               </span>
-            </p>
-            <p className="mt-1.5 text-xs text-[var(--dim)]">
-              A Space can't reach Muse chats or other Muses directly, so your Muse
-              agent bridges: messages you send in a linked/peer thread queue here,
-              the agent delivers them and confirms per message, and replies import
-              back. Sync runs on send, on open, on the sync icon, and on a schedule.
-              Recipients are picked when a thread starts and can change any time
-              inside it — adding someone queues the thread log for them on joining.
-              A thread started here is local-only until you open it and tap{" "}
-              <strong>Link</strong> — your agent creates a real side chat for it (or
-              attaches an existing one), then messages deliver there two-way.
-            </p>
-          </div>
-        )}
-      </div>
-          ),
-        },
-        {
-          id: "note",
-          label: "Chat note",
-          node: (
-      <p className="text-xs text-[var(--dim)]">
-        Cloths and tapestries contain their contents: threads appear
-        as miniatures inside their cloth, cloths nest the same way
-        inside cloths and tapestries, shrinking a step per level
-        (search still finds everything flat). Contents follow the
-        view — a list in list view, a grid in grid view — and cloth
-        tiles stay resizable either way. The expand icon on a cloth
-        opens it full screen, where ◀ ▶ cycle the cloths in its
-        tapestry and the back arrow returns to Threads. Tap the 🧶
-        for the Omniloom; drag it onto any cloth or tapestry —
-        miniature or full-size — to add its loom/superloom.
-        Long-press anything to drag it: a thread onto a cloth files
-        it, a cloth onto a cloth/tapestry nests it. The grid is 3
-        wide: 1 is the standard width and tiles — nested threads
-        and cloths included — resize down to 0.5, half as wide
-        again. Long-press a nested miniature's bottom-right corner
-        (or long-press it, then grab the handle that appears) and
-        drag to resize it; everything around it repositions live
-        as you drag. The ⋯ on any thread, cloth or tapestry
-        renames/edits it.
-      </p>
-          ),
-        },
-        {
-          id: "content",
-          label: "Threads, cloths and tapestries",
-          node: (
-            <div className="flex flex-col gap-2">
+            </span>
+          </button>
+          <button
+            type="button"
+            aria-label="Settings"
+            className={sheetRow}
+            onClick={() => {
+              setMoreSheetOpen(false);
+              hub.go("settings");
+            }}
+          >
+            <Settings size={16} aria-hidden className="shrink-0 text-[var(--dim)]" />
+            <span className="min-w-0 flex-1">Settings</span>
+          </button>
+        </div>
+      </Sheet>
+    )}
+    {helpOpen && (
+      <Sheet title="About Threads" anchor={moreAnchor} onClose={() => setHelpOpen(false)}>
+        <div className="flex flex-col gap-3 text-sm text-[var(--text)]">
+          <p>
+            A cloth is just a border around its threads, and a tapestry
+            is a further (double) border around cloths — no header, no
+            fill. Threads default to square tiles, the current width
+            with the equivalent height, inside a cloth exactly as
+            outside it. An empty cloth or tapestry is one tile; filing
+            a thread in or nesting a cloth in grows the border to wrap
+            its contents (search still finds everything flat). Contents
+            follow the view — a list in list view, a grid in grid view.
+          </p>
+          <p>
+            The 🧶 loom sits on the border's top-left corner, with a
+            right arrow beside it: tap the arrow and a menu bar extends
+            out to the other icons (detail, full screen, thread dots,
+            ⋯ edit); tapping any icon retracts it. The expand icon
+            opens the cloth full screen, where ◀ ▶ cycle the cloths in
+            its tapestry and the back arrow returns to Threads. Tap the
+            🧶 in the header for the Omniloom; drag it onto any cloth or
+            tapestry to add its loom/superloom.
+          </p>
+          <p>
+            When related side chats pile up, talk to the cloth's loom
+            instead of managing each thread: write there and it directs
+            each message to the relevant thread (or a nested cloth's
+            loom), with receipts. The ultimate condensed form: shrink
+            a cloth to a quarter grid cell (0.5×0.5) and it becomes
+            just its border with the loom centred, optionally ringed
+            by a little dot for each thread inside — tap a dot to open
+            that thread, the loom to talk to the group. Toggle the dots
+            from the corner menu or the cloth's ⋯ settings.
+          </p>
+          <p>
+            Long-press anything to drag it — no reorganise mode, no
+            Done button: the held cell gets the accent outline (cloth
+            and tapestry borders are their own), and its resize button
+            appears at its bottom-right.
+            Drag a thread onto a cloth's centre to file it, a cloth
+            onto a cloth/tapestry's centre to nest it. Drag either
+            straight out of its parent to the place you want it —
+            the other tiles rearrange to make room and it lands
+            exactly there, not at the bottom; cloth edges slot in
+            beside instead of nesting. Release
+            after a still long-press and it stays held so you can
+            grab its resize button; tap anywhere else to let go.
+            The grid is 3 wide: 1 is one square tile and everything —
+            nested threads and cloths included, sitting flush with
+            no padding inside their border — resizes down to 0.5, a
+            quarter cell.
+            Names sit centred, unless an icon or thumbnail preview
+            is enabled, which centres instead with the name at the
+            top left. The ⋯ on any thread, cloth or tapestry
+            renames/edits it.
+          </p>
+          <p className="text-xs text-[var(--dim)]">
+            Header: 🔍 searches threads, cloths and tapestries; ⊟ holds
+            show / sort / grid-list / split / arrange; ↻ shows the sync
+            breakdown and Sync threads now; the bot icon opens the
+            Gang ↔ Nyx agent communicae and the GitHub icon opens
+            GitHub sync · Work Queue; ⋯ holds Reorganise, About and
+            Settings. New threads, cloths and tapestries start from
+            the floating + pill, bottom-right.
+          </p>
+        </div>
+      </Sheet>
+    )}
+
+    <div
+      ref={chatGridWrapRef}
+      className="mt-2 flex flex-col gap-2"
+      onPointerDownCapture={() => {
+        // A fresh press clears any stale tile-drag mode, so a
+        // move-button tap can never inherit a drag-out commit.
+        tileDragRef.current = null;
+      }}
+    >
               {showMainEntry && (
                 <div className="overflow-hidden rounded-[var(--radius)] border border-[var(--accent)] bg-[var(--surface)]">
                   <MainChatEntry
@@ -1819,64 +2683,65 @@ function ChatList({
                 </p>
               ) : (
                 <TileGrid
-                  items={gridItems}
+                  items={displayItems}
                   view={view}
                   units={3}
+                  arrange={!extract}
+                  animateLayout={Boolean(extract)}
+                  arrangeSignal={arrangeSignal}
                   label="Threads, cloths and tapestries"
                   normalizeOrder={normalizeGridOrder}
                   onReorder={(ids) => {
-                    setSort({ mode: "curated", dir: "az" });
-                    const draggedIds = normalizeGridOrder(ids);
                     const byId = new Map(gridItems.map((i) => [i.id, i]));
-                    const draggedKeys = draggedIds
+                    const display = normalizeGridOrder(ids)
                       .map((id) => byId.get(id))
-                      .filter((i): i is ChatGridItem => Boolean(i))
-                      .map(chatGridKey);
-                    // Splice the dragged visible order into the full
-                    // mixed order so filtered-out entries keep their
-                    // places, and persist it as the curated grid order.
-                    const fullKeys = [
-                      ...sortChats(
-                        all.filter((c) => loomTierOf(c) !== "omniloom"),
-                        { mode: "curated", dir: "az" },
-                      ).map((c) => `chat:${c.id}`),
-                      ...clothTree(hub.state.cloths).map(
-                        ({ cloth }) => `cloth:${cloth.id}`,
-                      ),
-                    ];
-                    const subset = new Set(draggedKeys);
-                    let i = 0;
-                    const nextKeys = fullKeys.map((key) =>
-                      subset.has(key) ? (draggedKeys[i++] ?? key) : key,
-                    );
-                    // Keep the chats' own manual + drawer orders in
-                    // step with the chat subset of the drag.
-                    const draggedChats = pinBlockIds(
-                      draggedIds.filter((id) => id > 0),
-                      all,
-                    );
-                    const fullChats = sortChats(all, {
-                      mode: "curated",
-                      dir: "az",
-                    }).map((c) => c.id);
-                    const chatSubset = new Set(draggedChats);
-                    let j = 0;
-                    const nextChats = pinBlockIds(
-                      fullChats.map((id) =>
-                        chatSubset.has(id) ? (draggedChats[j++] ?? id) : id,
-                      ),
-                      all,
-                    );
-                    tileActions.onReorder(nextChats);
-                    void api
-                      .setLayoutOrder({ group: "items:chat-grid", ids: nextKeys })
-                      .then(() => api.reorderDrawerChats({ ids: nextChats }))
-                      .then(() => hub.refresh())
-                      .catch((e: unknown) =>
-                        hub.notice(
-                          e instanceof Error ? e.message : "Reorder failed.",
-                        ),
-                      );
+                      .filter((i): i is ChatGridItem => Boolean(i));
+                    // A nested cloth/thread (shown flat in search)
+                    // dragged to a slot — cloth edges, thread
+                    // tiles, grid background — moves out to that
+                    // exact slot in the same commit, not the
+                    // bottom. Centre drops nest/file instead and
+                    // never reach onReorder.
+                    const drag = tileDragRef.current;
+                    tileDragRef.current = null;
+                    const dragged =
+                      drag &&
+                      drag.mode === "insert" &&
+                      Date.now() - drag.at < 1500
+                        ? drag.item
+                        : null;
+                    const moveOut: ExtractDragInfo | undefined =
+                      dragged?.kind === "cloth" &&
+                      dragged.cloth.parentId !== null
+                        ? {
+                            kind: "cloth",
+                            cloth: dragged.cloth,
+                            label: dragged.cloth.name,
+                            sublabel: dragged.cloth.kind,
+                            homeClothId: dragged.cloth.parentId,
+                            validClothIds: new Set(),
+                            sourceEl: null,
+                            sourceRect: { left: 0, top: 0, width: 0, height: 0 },
+                            grabFracX: 0.5,
+                            grabFracY: 0.5,
+                          }
+                        : dragged?.kind === "chat" &&
+                            !isLoomNode(dragged.node) &&
+                            metaNum(dragged.node, "clothId")
+                          ? {
+                              kind: "thread",
+                              thread: dragged.node,
+                              label: nodeDisplayTitle(dragged.node),
+                              sublabel: "thread",
+                              homeClothId: metaNum(dragged.node, "clothId"),
+                              validClothIds: new Set(),
+                              sourceEl: null,
+                              sourceRect: { left: 0, top: 0, width: 0, height: 0 },
+                              grabFracX: 0.5,
+                              grabFracY: 0.5,
+                            }
+                          : undefined;
+                    persistDisplayOrder(display, moveOut);
                   }}
                   onResize={(t, w, h) => {
                     if (t.kind === "chat") tileActions.onResizeNode(t.node, w, h);
@@ -1897,22 +2762,79 @@ function ChatList({
                   }
                   externalDrop={{
                     selector: "[data-cloth-drop-id]",
+                    resolveTarget: (t, x, y) => {
+                      const mark = (mode: "nest" | "insert" | "home") => {
+                        tileDragRef.current = { item: t, mode, at: Date.now() };
+                      };
+                      const stack = document.elementsFromPoint(x, y);
+                      let clothEl: HTMLElement | null = null;
+                      for (const el of stack) {
+                        const candidate =
+                          el.closest<HTMLElement>("[data-cloth-drop-id]");
+                        if (!candidate) continue;
+                        // Skip the dragged tile itself and the
+                        // miniatures inside it.
+                        const tileEl =
+                          candidate.closest<HTMLElement>("[data-tile-id]");
+                        if (tileEl && Number(tileEl.dataset.tileId) === t.id) {
+                          continue;
+                        }
+                        clothEl = candidate;
+                        break;
+                      }
+                      if (!clothEl) {
+                        mark("insert");
+                        return null;
+                      }
+                      const clothId = Number(clothEl.dataset.clothDropId);
+                      if (!Number.isFinite(clothId)) {
+                        mark("insert");
+                        return null;
+                      }
+                      // Router tiles drop anywhere on a cloth to
+                      // make/open its router.
+                      if (t.kind === "chat" && isLoomNode(t.node)) {
+                        mark("nest");
+                        return clothEl;
+                      }
+                      const homeId =
+                        t.kind === "cloth"
+                          ? t.cloth.parentId
+                          : metaNum(t.node, "clothId") || null;
+                      if (clothId === homeId) {
+                        if (inCentreZone(clothEl, x, y)) {
+                          mark("home");
+                          return { el: clothEl, block: true };
+                        }
+                        mark("insert");
+                        return null;
+                      }
+                      const validHome =
+                        t.kind === "cloth"
+                          ? clothId !== t.cloth.id &&
+                            !(t.cloth.kind === "tapestry" &&
+                              clothEl.dataset.clothKind !== "tapestry") &&
+                            !descendantClothIds(hub.state.cloths, t.cloth.id).has(clothId)
+                          : clothEl.dataset.clothKind === "cloth" &&
+                            clothId !== metaNum(t.node, "clothId");
+                      // Centre nests/files; edges slot in beside,
+                      // rearranging the other tiles to make room.
+                      if (validHome && inCentreZone(clothEl, x, y)) {
+                        mark("nest");
+                        return clothEl;
+                      }
+                      mark("insert");
+                      return null;
+                    },
                     isValid: (t, el) => {
                       const clothId = Number(el.dataset.clothDropId);
                       if (!Number.isFinite(clothId)) return false;
-                      // Any router tile dropped on a cloth/tapestry
-                      // makes/opens its router chat. (The 🧶 icon
-                      // above the grid drags itself the same way.)
                       if (t.kind === "chat" && isLoomNode(t.node)) return true;
-                      // A cloth/tapestry long-press dragged onto a
-                      // valid parent nests there (same repositioning
-                      // gesture as threads; no persistent grips).
                       if (t.kind === "cloth") {
                         if (clothId === t.cloth.id || clothId === t.cloth.parentId) return false;
                         if (t.cloth.kind === "tapestry" && el.dataset.clothKind !== "tapestry") return false;
                         return !descendantClothIds(hub.state.cloths, t.cloth.id).has(clothId);
                       }
-                      // A thread dropped on a cloth files into it.
                       return (
                         t.kind === "chat" &&
                         el.dataset.clothKind === "cloth" &&
@@ -1920,6 +2842,7 @@ function ChatList({
                       );
                     },
                     onDrop: (t, el) => {
+                      tileDragRef.current = null;
                       const clothId = Number(el.dataset.clothDropId);
                       if (t.kind === "chat" && isLoomNode(t.node)) {
                         openRouter.mutate(clothId);
@@ -1952,12 +2875,36 @@ function ChatList({
                     },
                   }}
                   renderTile={(t) =>
-                    t.kind === "cloth" ? (
+                    t.preview ? (
+                      <div
+                        aria-hidden
+                        data-extract-preview
+                        className="flex h-full w-full flex-col items-center justify-center overflow-hidden text-center outline-2 outline-dashed outline-[var(--accent)] [outline-offset:-2px]"
+                        style={{
+                          background:
+                            t.kind === "cloth" ? "transparent" : "var(--raised)",
+                          ...(t.kind === "cloth"
+                            ? clothBorderStyle(t.cloth.kind)
+                            : {}),
+                        }}
+                      >
+                        <span className="font-display max-w-full truncate px-1 text-sm font-bold leading-tight text-[var(--text)]">
+                          {t.kind === "cloth"
+                            ? t.cloth.name
+                            : nodeDisplayTitle(t.node)}
+                        </span>
+                        <span className="text-[11px] leading-tight text-[var(--dim)]">
+                          {t.kind === "cloth" ? t.cloth.kind : "thread"}
+                        </span>
+                      </div>
+                    ) : t.kind === "cloth" ? (
                       <ClothTile
                         cloth={t.cloth}
                         depth={t.depth}
                         parentName={t.parentName}
                         view={view}
+                        tileW={t.w}
+                        tileH={t.h}
                         selected={selectedClothId === t.cloth.id}
                         onSelect={() =>
                           setSelectedClothId(
@@ -2004,12 +2951,61 @@ function ChatList({
                 />
               )}
               <DragChipView chip={chip} />
-            </div>
-          ),
-        },
-      ]}
-    />
-    </>
+              {extract && !extract.dropped && extractSnapRef.current && (
+                <div
+                  ref={extractCloneRef}
+                  aria-hidden
+                  className="pointer-events-none fixed z-50 flex flex-col items-center justify-center overflow-hidden text-center shadow-2xl outline-2 outline-[var(--accent)] [will-change:left,top,width,height]"
+                  style={(() => {
+                    const snap = extractSnapRef.current;
+                    const preview = snap.previewItem;
+                    const inserting = extract.mode === "insert";
+                    const width = inserting
+                      ? snap.view === "grid"
+                        ? snap.halfColPx * preview.w * 2
+                        : snap.gridWidth *
+                          ((preview.kind === "cloth"
+                            ? preview.cloth.width
+                            : rowWidth(preview.node)) /
+                            100)
+                      : extract.info.sourceRect.width;
+                    const height = inserting
+                      ? snap.view === "grid"
+                        ? snap.halfRowPx * preview.h * 2
+                        : 34 + preview.h * 42
+                      : extract.info.sourceRect.height;
+                    return {
+                      left: extract.x,
+                      top: extract.y,
+                      width,
+                      height,
+                      transform: `translate(${-extract.info.grabFracX * 100}%, ${-extract.info.grabFracY * 100}%)`,
+                      transition:
+                        "width 180ms cubic-bezier(0.22,1,0.36,1), height 180ms cubic-bezier(0.22,1,0.36,1)",
+                      background:
+                        extract.info.kind === "cloth"
+                          ? "color-mix(in srgb, var(--surface) 88%, transparent)"
+                          : "var(--raised)",
+                      ...(extract.info.kind === "cloth" && extract.info.cloth
+                        ? clothBorderStyle(extract.info.cloth.kind)
+                        : {}),
+                    };
+                  })()}
+                >
+                  <span className="font-display max-w-full truncate px-1 text-sm font-bold leading-tight text-[var(--text)]">
+                    {extract.info.label}
+                  </span>
+                  <span className="text-[11px] leading-tight text-[var(--dim)]">
+                    {extract.mode === "insert"
+                      ? "drop here"
+                      : extract.mode === "nest"
+                        ? "nest inside"
+                        : extract.info.sublabel}
+                  </span>
+                </div>
+              )}
+    </div>
+    </ExtractDragContext.Provider>
   );
 }
 

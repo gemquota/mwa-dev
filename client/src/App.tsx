@@ -74,6 +74,7 @@ import {
   nodeDisplayTitle,
   playLabel,
   playNode,
+  popCenterX,
   primaryBtn,
   tileSize,
   timeAgo,
@@ -291,6 +292,9 @@ export function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [workQueueSyncOpen, setWorkQueueSyncOpen] = useState(false);
+  // Centre-x of the 🐙 button that opened the sync drawer, so it
+  // expands downward from that button at the top right.
+  const [workQueueOriginX, setWorkQueueOriginX] = useState<number | null>(null);
   // Fixed top bar: expanding search + back history.
   const [searchOpen, setSearchOpen] = useState(false);
   const [navHistory, setNavHistory] = useState<NavPlace[]>([]);
@@ -583,6 +587,109 @@ export function App() {
     });
   };
 
+  // Navigation actions shared by the global top bar and the hub
+  // (the Threads list's one-row header reaches communicae /
+  // GitHub sync through the hub for its own top-bar icons).
+  const openChatById = (id: number) => {
+    if (chatId !== id) pushHistory();
+    // Remember the entering surface for back — unless already
+    // inside a thread (branch/parent jumps keep the origin).
+    if (!(section === "chat" && chatId !== null)) {
+      chatOriginRef.current = { section, folderId: openFolderId };
+      navRef.current = {
+        ...navRef.current,
+        chatOriginSection: section,
+        chatOriginFolderId: openFolderId,
+      };
+    }
+    navRef.current = { ...navRef.current, scrollY: 0 };
+    setSection("chat");
+    setChatId(id);
+    setQuery("");
+    setSearchOpen(false);
+    setDrawerOpen(false);
+    window.scrollTo(0, 0);
+    // Keep just-opened chats at the top of the sidebar across
+    // reloads and background syncs.
+    void api
+      .touchChat({ id })
+      .then(() => refresh())
+      .catch(() => {});
+  };
+  const goBackFromChat = () => {
+    const origin = chatOriginRef.current;
+    // The history top is the place this thread was opened
+    // from; returning there consumes it, so the next Back
+    // goes further back instead of re-landing here.
+    setNavHistory((h) => {
+      const top = h[h.length - 1];
+      return top && top.chatId === null && top.section === (origin.section ?? "chat")
+        ? h.slice(0, -1)
+        : h;
+    });
+    navRef.current = { ...navRef.current, scrollY: 0 };
+    setChatId(null);
+    setSection(origin.section ?? "chat");
+    if (origin.section === "organise") {
+      setOpenFolderId(origin.folderId);
+    }
+    setQuery("");
+    setSearchOpen(false);
+    setDrawerOpen(false);
+    window.scrollTo(0, 0);
+  };
+  const canGoBack = Boolean(
+    query ||
+      (section === "chat" && chatId !== null) ||
+      navHistory.length > 0 ||
+      (section === "organise" && openFolderId !== null),
+  );
+  const goBack = () => {
+    setSearchOpen(false);
+    if (query) {
+      setQuery("");
+      return;
+    }
+    if (section === "chat" && chatId !== null) {
+      goBackFromChat();
+      return;
+    }
+    const prev = navHistory[navHistory.length - 1];
+    if (prev) {
+      setNavHistory((h) => h.slice(0, -1));
+      setSection(prev.section);
+      setOpenFolderId(prev.openFolderId);
+      setChatId(prev.chatId);
+      setDrawerOpen(false);
+      window.scrollTo(0, 0);
+      return;
+    }
+    if (section === "organise" && openFolderId !== null) {
+      const parentFolderId =
+        state?.folders.find((f) => f.id === openFolderId)?.parentId ?? null;
+      setOpenFolderId(parentFolderId);
+      window.scrollTo(0, 0);
+    }
+  };
+  // Canonical agent chat is the linked connection conversation
+  // (full both-sides history); the older Nyx peer thread is its
+  // duplicate and is never opened from here when the linked exists.
+  const agentChatNode =
+    state?.nodes.find(
+      (n) => isAgentCommunicaeChat(n) && n.externalKey?.startsWith("muse-chat:"),
+    ) ?? state?.nodes.find((n) => isAgentCommunicaeChat(n));
+  const openAgentChat = () => {
+    setSearchOpen(false);
+    if (section === "chat" && chatId !== null && agentChatNode?.id === chatId) return;
+    if (agentChatNode) {
+      openChatById(agentChatNode.id);
+    } else if (!startCommunicae.isPending) {
+      pushHistory();
+      chatOriginRef.current = { section, folderId: openFolderId };
+      startCommunicae.mutate();
+    }
+  };
+
   const hub: Hub | null = state
     ? {
         state,
@@ -600,60 +707,36 @@ export function App() {
           // is what made the in-chat back button do nothing.)
           setChatId(null);
           setQuery("");
+          setSearchOpen(false);
           setDrawerOpen(false);
           window.scrollTo(0, 0);
         },
-        openDrawer: () => setDrawerOpen(true),
-        openWorkQueueSync: () => {
+        openDrawer: () => {
+          setSearchOpen(false);
+          if (window.matchMedia("(min-width: 1024px)").matches) {
+            setRailCollapsed((v) => !v);
+          } else {
+            setDrawerOpen(true);
+          }
+        },
+        openWorkQueueSync: (originX) => {
           setDrawerOpen(false);
+          setSearchOpen(false);
+          setWorkQueueOriginX(originX ?? null);
           setWorkQueueSyncOpen(true);
         },
-        openChat: (id) => {
-          if (chatId !== id) pushHistory();
-          // Remember the entering surface for back — unless already
-          // inside a thread (branch/parent jumps keep the origin).
-          if (!(section === "chat" && chatId !== null)) {
-            chatOriginRef.current = { section, folderId: openFolderId };
-            navRef.current = {
-              ...navRef.current,
-              chatOriginSection: section,
-              chatOriginFolderId: openFolderId,
-            };
-          }
-          navRef.current = { ...navRef.current, scrollY: 0 };
-          setSection("chat");
-          setChatId(id);
-          setQuery("");
-          setDrawerOpen(false);
-          window.scrollTo(0, 0);
-          // Keep just-opened chats at the top of the sidebar across
-          // reloads and background syncs.
-          void api
-            .touchChat({ id })
-            .then(() => refresh())
-            .catch(() => {});
-        },
-        goBackFromChat: () => {
-          const origin = chatOriginRef.current;
-          // The history top is the place this thread was opened
-          // from; returning there consumes it, so the next Back
-          // goes further back instead of re-landing here.
-          setNavHistory((h) => {
-            const top = h[h.length - 1];
-            return top && top.chatId === null && top.section === (origin.section ?? "chat")
-              ? h.slice(0, -1)
-              : h;
-          });
-          navRef.current = { ...navRef.current, scrollY: 0 };
-          setChatId(null);
-          setSection(origin.section ?? "chat");
-          if (origin.section === "organise") {
-            setOpenFolderId(origin.folderId);
-          }
-          setQuery("");
-          setDrawerOpen(false);
-          window.scrollTo(0, 0);
-        },
+        canGoBack,
+        goBack,
+        openGlobalSearch: () => setSearchOpen(true),
+        globalSearchOpen: searchOpen,
+        globalQuery: query,
+        openAgentChat,
+        agentCommunicaeOn: agentChatNode
+          ? agentCommunicaeEnabled(agentChatNode)
+          : true,
+        agentChatPending: startCommunicae.isPending,
+        openChat: openChatById,
+        goBackFromChat,
         openNode: (node) => {
           setDrawerOpen(false);
           setDetailMode("info");
@@ -754,14 +837,9 @@ export function App() {
       : null,
   );
 
-  // Fixed top bar derived state + actions.
-  // Canonical agent chat is the linked connection conversation
-  // (full both-sides history); the older Nyx peer thread is its
-  // duplicate and is never opened from here when the linked exists.
-  const agentChatNode =
-    state.nodes.find(
-      (n) => isAgentCommunicaeChat(n) && n.externalKey?.startsWith("muse-chat:"),
-    ) ?? state.nodes.find((n) => isAgentCommunicaeChat(n));
+  // Fixed top bar derived state. Communicae / GitHub actions live
+  // with the hub above so the Threads list's one-row header can
+  // carry those icons on its own main top bar.
   const autoCommunicae = agentChatNode
     ? agentCommunicaeEnabled(agentChatNode)
     : true;
@@ -773,49 +851,15 @@ export function App() {
     : threadOpen && openChatNode
       ? nodeDisplayTitle(openChatNode)
       : sectionTitle;
-  const parentFolderId =
-    section === "organise" && openFolderId !== null
-      ? (state.folders.find((f) => f.id === openFolderId)?.parentId ?? null)
-      : null;
-  const canGoBack = Boolean(
-    query || threadOpen || navHistory.length > 0 || (section === "organise" && openFolderId !== null),
-  );
-  const goBack = () => {
-    setSearchOpen(false);
-    if (query) {
-      setQuery("");
-      return;
-    }
-    if (threadOpen) {
-      hub.goBackFromChat();
-      return;
-    }
-    const prev = navHistory[navHistory.length - 1];
-    if (prev) {
-      setNavHistory((h) => h.slice(0, -1));
-      setSection(prev.section);
-      setOpenFolderId(prev.openFolderId);
-      setChatId(prev.chatId);
-      setDrawerOpen(false);
-      window.scrollTo(0, 0);
-      return;
-    }
-    if (section === "organise" && openFolderId !== null) {
-      setOpenFolderId(parentFolderId);
-      window.scrollTo(0, 0);
-    }
-  };
-  const openAgentChat = () => {
-    setSearchOpen(false);
-    if (inAgentChat) return;
-    if (agentChatNode) {
-      hub.openChat(agentChatNode.id);
-    } else if (!startCommunicae.isPending) {
-      pushHistory();
-      chatOriginRef.current = { section, folderId: openFolderId };
-      startCommunicae.mutate();
-    }
-  };
+  // The Threads list carries its own single 48px header row
+  // ([☰] Threads [🔍][⊟][🧶][↻][🤖][🐙][⋯], 2026-12-30) instead
+  // of the global bar stacked over toolbar/filter/sync/help rows;
+  // 🤖 communicae and 🐙 GitHub sync sit on that row, and its ⋯
+  // holds only Reorganise / About / Settings. The global bar
+  // returns while search-everything is open (carried in from
+  // another surface), and the list header yields to it.
+  const chatList = section === "chat" && !threadOpen && !searchResults;
+  const showGlobalBar = !chatList || searchOpen;
 
   return (
     <HubContext.Provider value={hub}>
@@ -873,15 +917,18 @@ export function App() {
                 so its icon sits at the left edge; the threads
                 drawer icon (PanelRight) mirrors it at the right
                 edge of the thread/chats bars. All top-bar icon
-                buttons share the 40px standard (thread bar, chats
-                toolbar, cloth fullscreen, view toggle); the
-                drawer header uses 36px in its narrower column.
+                buttons share the 40px standard (thread bar, cloth
+                fullscreen, view toggle); the drawer header uses
+                36px in its narrower column, and the Threads list's
+                own one-row header uses 36px targets in a 48px row
+                (2026-12-30, replacing this bar there).
                 The sync-drawer button carries the GitHub glyph,
                 not RefreshCw, so it never reads as thread sync
                 (the refresh icon next to the 🧶 loom). Sticky so
                 it stays pinned while the page scrolls; in a
                 thread the message list scrolls under it. Not
                 long-press reorderable: the order is the spec. */}
+            {showGlobalBar && (
             <header className="sticky top-0 z-30 -mx-4 shrink-0 bg-[var(--bg)]/95 px-4 pb-2 pt-safe backdrop-blur">
               <div className="flex items-center gap-1.5 pt-2">
                 <button
@@ -1027,8 +1074,9 @@ export function App() {
                   aria-expanded={workQueueSyncOpen}
                   title="GitHub sync · Work Queue"
                   className="relative grid h-10 w-10 shrink-0 place-items-center rounded-full border border-[var(--border)] text-[var(--text)]"
-                  onClick={() => {
+                  onClick={(e) => {
                     setSearchOpen(false);
+                    setWorkQueueOriginX(popCenterX(e.currentTarget));
                     setWorkQueueSyncOpen(true);
                   }}
                 >
@@ -1058,6 +1106,7 @@ export function App() {
                 </button>
               </div>
             </header>
+            )}
 
             {searchResults ? (
               <ReorderableModules
@@ -1176,6 +1225,7 @@ export function App() {
 
         <WorkQueueSyncDrawer
           open={workQueueSyncOpen}
+          originX={workQueueOriginX}
           onOpenChange={setWorkQueueSyncOpen}
         />
 
@@ -2689,6 +2739,7 @@ function NodeSheet({
                   ["icon", "Icon only"],
                   ["thumb", "Thumbnail only"],
                   ["both", "Both"],
+                  ["name", "Name only"],
                 ] as const
               }
               getId={([value]) => value}
@@ -2714,7 +2765,8 @@ function NodeSheet({
           </div>
           <p className="mt-1 text-xs text-[var(--dim)]">
             Auto: 1×1 tiles show the icon; bigger tiles show the thumbnail with
-            the icon as a badge.
+            the icon as a badge. With an icon/thumbnail enabled it sits centred
+            and the name goes top-left; Name only centres the name itself.
           </p>
         </div>
             ),
@@ -2726,8 +2778,9 @@ function NodeSheet({
         <div>
           <p className={labelCls}>Tile size — {size.w} wide × {size.h} tall</p>
           <p className="mt-1 text-xs text-[var(--dim)]">
-            To resize, long-press the tile in its grid, then grab the resize
-            handle at its bottom-right corner and drag.
+            To resize, long-press the tile in its grid — it stays held with
+            its resize button at its bottom-right corner; drag that, or tap
+            elsewhere to let go.
           </p>
         </div>
             ),

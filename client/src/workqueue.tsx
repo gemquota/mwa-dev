@@ -41,7 +41,16 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import { GithubSyncPanel } from "./githubSync";
-import { forceGatedFetch, gatedFetch, ghostBtn, invalidateGated, primaryBtn, useHub } from "./shared";
+import {
+  forceGatedFetch,
+  gatedFetch,
+  ghostBtn,
+  invalidateGated,
+  popCenterX,
+  primaryBtn,
+  useHub,
+} from "./shared";
+import type { CSSProperties } from "react";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -1001,7 +1010,7 @@ export function WorkQueueSection() {
           type="button"
           aria-label="Open work queue sync drawer"
           className={ghostBtn}
-          onClick={() => hub.openWorkQueueSync()}
+          onClick={(e) => hub.openWorkQueueSync(popCenterX(e.currentTarget))}
         >
           <span className="flex items-center gap-1.5">
             <GitBranch size={14} aria-hidden="true" /> Sync drawer
@@ -1014,12 +1023,16 @@ export function WorkQueueSection() {
 }
 
 /** Full-screen sync drawer, separate from the menu (squid pattern):
-    expands over the whole screen, retracts on close / Escape. */
+    expands from the right side at the top, downward from the 🐙
+    button that opened it (originX = that button's centre), and
+    retracts back into it on close / Escape. */
 export function WorkQueueSyncDrawer({
   open,
+  originX,
   onOpenChange,
 }: {
   open: boolean;
+  originX?: number | null;
   onOpenChange: (open: boolean) => void;
 }) {
   const hub = useHub();
@@ -1070,6 +1083,16 @@ export function WorkQueueSyncDrawer({
         className={`${
           closing ? "queue-drawer-out" : "queue-drawer-in"
         } flex h-full w-full flex-col bg-[var(--bg)] text-[var(--text)]`}
+        style={
+          {
+            // No captured button (programmatic open): fall back to
+            // where the 🐙 sits in both top bars, second from right.
+            "--pop-x":
+              originX != null ? `${originX}px` : "calc(100% - 4.25rem)",
+            "--pop-half": "1.25rem",
+            "--pop-radius": "0px",
+          } as CSSProperties
+        }
       >
         <div className="grid shrink-0 grid-cols-[1fr_2.25rem] items-center px-4 pb-1 pt-safe">
           <h2 className="font-display flex items-center gap-2 pt-2 text-lg font-extrabold">

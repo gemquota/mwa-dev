@@ -319,6 +319,7 @@ export function HomeSection() {
                 items={nodeTileItems(pinned)}
                 view="grid"
                 label="Pinned"
+                itemLabel={(t) => t.node.title}
                 onReorder={(ids) =>
                   tileActions.onReorder(
                     spliceOrder(
@@ -873,6 +874,7 @@ export function KindSection({ kind }: { kind: Kind }) {
           items={nodeTileItems(visible)}
           view={view}
           label={KIND_META[kind].plural}
+          itemLabel={(t) => t.node.title}
           onReorder={(ids) => {
             setSort("manual");
             tileActions.onReorder(
@@ -1097,6 +1099,7 @@ export function FeedSection() {
               items={nodeTileItems(sortNodes(topics, "manual"))}
               view={topicView}
               label="Feed topics"
+              itemLabel={(t) => t.node.title}
               onReorder={(ids) =>
                 tileActions.onReorder(
                   spliceOrder(
@@ -1172,6 +1175,7 @@ export function FeedSection() {
             items={items.map((item) => ({ id: item.id, w: item.tileW, h: item.tileH, item }))}
             view={itemView}
             label="Feed items"
+            itemLabel={(t) => t.item.title}
             onReorder={(ids) => {
               setItemSort("manual");
               reorderFeed.mutate(ids);
@@ -1718,6 +1722,7 @@ export function OrganiseSection() {
               items={nodeTileItems(sortNodes(nodes, "manual"))}
               view={view}
               label={KIND_META[kind].plural}
+              itemLabel={(t) => t.node.title}
               onReorder={(ids) =>
                 tileActions.onReorder(
                   spliceOrder(

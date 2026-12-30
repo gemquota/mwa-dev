@@ -1,4 +1,10 @@
-import { createContext, useContext, useEffect, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import {
   Atom,
   BookMarked,
@@ -419,10 +425,28 @@ export interface Hub {
   state: State;
   section: Section;
   go: (section: Section, folderId?: number | null) => void;
-  /** Opens the main side drawer (phone overlay; a rail on desktop). */
+  /** Main menu button: opens the drawer overlay on phone, toggles
+   * the persistent rail on desktop — same as the top-bar ☰. The
+   * Threads list carries its own one-row header (2026-12-30), so
+   * these top-bar actions are hub-level for that header row. */
   openDrawer: () => void;
-  /** Opens the full-screen Work Queue sync drawer (separate from the menu). */
-  openWorkQueueSync: () => void;
+  /** Opens the full-screen Work Queue sync drawer (separate from
+   * the menu). Pass the opening button's centre-x (popCenterX) so
+   * the drawer expands downward from that button at the top. */
+  openWorkQueueSync: (originX?: number) => void;
+  /** Top-bar Back, for surfaces whose header has no back arrow. */
+  canGoBack: boolean;
+  goBack: () => void;
+  /** Search-everything (the global top-bar search), wherever the
+   * surface's own header search is scoped narrower. While it is
+   * open the global bar shows and the surface header yields. */
+  openGlobalSearch: () => void;
+  globalSearchOpen: boolean;
+  globalQuery: string;
+  /** Gang ↔ Nyx automatic agent communicae (top-bar bot). */
+  openAgentChat: () => void;
+  agentCommunicaeOn: boolean;
+  agentChatPending: boolean;
   openFolderId: number | null;
   openChat: (chatId: number) => void;
   /** In-chat back: returns to the surface the chat was opened from
@@ -555,13 +579,61 @@ export function EmptyState({
   );
 }
 
+/**
+ * Where a top-bar pop-out hangs from: captured from the button
+ * that opened it, so the panel sits at the top right under that
+ * button and expands downward from it (Dayne, 2026-12-30)
+ * instead of rising as a bottom sheet. `originFromRight` is the
+ * button centre's distance from the panel's right edge, so the
+ * same anchor stays true if a follow-on panel is wider.
+ */
+export interface PopAnchor {
+  top: number;
+  right: number;
+  originFromRight: number;
+}
+
+export function popAnchorFrom(el: HTMLElement, panelWidth = 420): PopAnchor {
+  const r = el.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const w = Math.min(panelWidth, Math.max(0, vw - 16));
+  // Right edge aligns with the button's, clamped so the panel
+  // never leaves the screen on a phone (where ⊟/↻ sit mid-row).
+  const right = Math.max(8, Math.min(vw - r.right, vw - 8 - w));
+  const originFromRight = vw - right - (r.left + r.width / 2);
+  return {
+    top: Math.round(r.bottom + 6),
+    right: Math.round(right),
+    originFromRight: Math.round(
+      Math.min(Math.max(20, w - 20), Math.max(20, originFromRight)),
+    ),
+  };
+}
+
+/** Button centre-x in the viewport — the full-screen sync
+ * drawer's expansion origin. */
+export function popCenterX(el: HTMLElement): number {
+  const r = el.getBoundingClientRect();
+  return Math.round(
+    Math.min(window.innerWidth - 20, Math.max(20, r.left + r.width / 2)),
+  );
+}
+
 export function Sheet({
   title,
   onClose,
+  anchor,
+  width = 420,
   children,
 }: {
   title: string;
   onClose: () => void;
+  /** Top-bar pop-out: hang from this button anchor at the top
+   * right and expand downward from it. Omit for the usual
+   * bottom sheet (tiles, floating pill, detail/edit). */
+  anchor?: PopAnchor | null;
+  /** Anchored panel width cap in px (phone: screen minus 1rem). */
+  width?: number;
   children: ReactNode;
 }) {
   useEffect(() => {
@@ -571,6 +643,48 @@ export function Sheet({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
+  const header = (
+    <div className="mb-4 flex items-center justify-between gap-3">
+      <h2 className="font-display text-lg font-bold text-[var(--text)]">{title}</h2>
+      <button
+        type="button"
+        aria-label={`Close ${title}`}
+        onClick={onClose}
+        className="rounded-full border border-[var(--border)] px-3 py-1 text-sm text-[var(--dim)]"
+      >
+        Done
+      </button>
+    </div>
+  );
+  if (anchor) {
+    return (
+      <div
+        className="fixed inset-0 z-40 bg-black/30"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        onClick={onClose}
+      >
+        <div
+          data-popdown={title}
+          className="popdown-in absolute overflow-y-auto overscroll-contain rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl"
+          style={
+            {
+              top: anchor.top,
+              right: anchor.right,
+              width: `min(${width}px, calc(100vw - 1rem))`,
+              maxHeight: `calc(100dvh - ${anchor.top + 12}px)`,
+              "--pop-x": `calc(100% - ${anchor.originFromRight}px)`,
+            } as CSSProperties
+          }
+          onClick={(e) => e.stopPropagation()}
+        >
+          {header}
+          {children}
+        </div>
+      </div>
+    );
+  }
   return (
     <div
       className="fixed inset-0 z-40 flex items-end justify-center bg-black/55 sm:items-center"
@@ -583,17 +697,7 @@ export function Sheet({
         className="max-h-[88dvh] w-full max-w-lg overflow-y-auto rounded-t-3xl bg-[var(--surface)] p-5 pb-safe sm:rounded-3xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="mb-4 flex items-center justify-between gap-3">
-          <h2 className="font-display text-lg font-bold text-[var(--text)]">{title}</h2>
-          <button
-            type="button"
-            aria-label={`Close ${title}`}
-            onClick={onClose}
-            className="rounded-full border border-[var(--border)] px-3 py-1 text-sm text-[var(--dim)]"
-          >
-            Done
-          </button>
-        </div>
+        {header}
         {children}
       </div>
     </div>
@@ -658,11 +762,11 @@ export const ICON_CHOICES: Record<string, LucideIcon> = {
   wrench: Wrench,
 };
 
-export type DisplayMode = "auto" | "icon" | "thumb" | "both";
+export type DisplayMode = "auto" | "icon" | "thumb" | "both" | "name";
 
 export function displayMode(node: Node): DisplayMode {
   const v = metaStr(node, "display");
-  return v === "icon" || v === "thumb" || v === "both" ? v : "auto";
+  return v === "icon" || v === "thumb" || v === "both" || v === "name" ? v : "auto";
 }
 
 export function tileSize(node: Node): { w: number; h: number } {
@@ -715,6 +819,9 @@ export function tileShows(
 ): { thumb: boolean; icon: boolean } {
   const { thumb } = nodeArt(node);
   const mode = displayMode(node);
+  // Name only: no icon, image or thumbnail preview enabled, so
+  // the tile centres the item name itself.
+  if (mode === "name") return { thumb: false, icon: false };
   if (mode === "icon") return { thumb: false, icon: true };
   if (mode === "thumb") return { thumb: Boolean(thumb), icon: !thumb };
   if (mode === "both") return { thumb: Boolean(thumb), icon: true };

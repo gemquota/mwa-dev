@@ -314,19 +314,25 @@ export const cloths = sqliteTable("cloths", {
   width: integer("width").notNull().default(100),
   // Grid tile span in the chats list/grid, where cloths and
   // tapestries sit as entries alongside threads (2026-12-30).
-  // Default 2x1.5 is the old rendered floor, made explicit by
-  // migration 0021 so a cloth tile can now resize below it, down
-  // to 0.5 wide in the 3-wide chats grid.
-  tileW: integer("tile_w").notNull().default(2),
-  tileH: integer("tile_h").notNull().default(1),
+  // Border model: a cloth is just a border around its threads, a
+  // tapestry a further border around cloths; an empty cloth or
+  // tapestry defaults to one tile (1x1, square like a thread),
+  // grows to wrap its contents as they are filed/nested in, and
+  // can shrink to a quarter cell (0.5x0.5) — the condensed form
+  // with the loom centred and thread dots around it.
+  tileW: real("tile_w").notNull().default(1),
+  tileH: real("tile_h").notNull().default(1),
   // Nested miniature span inside a parent cloth/tapestry, in the
-  // 3-wide contents grid (1 = standard width, 0.5 = half that,
-  // the new floor). Null = never resized nested: width defaults
-  // to the full 3-wide row and height fits the contents. Threads
-  // carry the same pair in node meta (nestedW/nestedH, default
-  // 1x1) via setThreadNestedSize.
+  // contents grid (1 = one standard square tile, 0.5 = quarter
+  // cell). Null = never resized nested: one tile wide, height
+  // fits the contents (an empty nested cloth renders 1x1).
+  // Threads carry the same pair in node meta (nestedW/nestedH,
+  // default 1x1) via setThreadNestedSize.
   nestedW: real("nested_w"),
   nestedH: real("nested_h"),
+  // Quarter-cell condensed form: show a little dot/icon around
+  // the centred loom for each thread inside (1 = show, default).
+  threadDots: integer("thread_dots").notNull().default(1),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
