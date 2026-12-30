@@ -316,10 +316,24 @@ export function useLongPressReorder({
       if (!press.activated) {
         setDragView(null);
         // Still long-press on a row with no rename (divider, footer):
-        // keep the old behaviour — enter reorganise mode.
-        if (press.longPressed && !press.moved && press.reorderable) {
+        // keep the old behaviour — enter reorganise mode. A
+        // pointercancel never does any of this.
+        if (
+          press.longPressed &&
+          !press.moved &&
+          press.reorderable &&
+          !drop?.cancelled
+        ) {
           setArranging(true);
         }
+        return;
+      }
+      if (drop?.cancelled) {
+        // pointercancel aborts: the preview order reverts and
+        // nothing commits (no reorder, rename or delete).
+        suppressClickUntilRef.current = Date.now() + 400;
+        setDragView(null);
+        setOverride(press.group, null);
         return;
       }
       suppressClickUntilRef.current = Date.now() + 400;
@@ -459,9 +473,8 @@ export function useLongPressReorder({
     const onCancel = (e: PointerEvent) => {
       const press = pressRef.current;
       if (!press || e.pointerId !== press.pointerId) return;
-      // Commit what the user had already dragged to; reverting on a
-      // browser scroll-takeover felt like the gesture "didn't work".
-      // A cancel never renames or deletes, though.
+      // pointercancel aborts the gesture: preview reverts, no
+      // reorder/rename/delete commits. Only pointerup commits.
       endPress({ x: e.clientX, y: e.clientY, cancelled: true });
     };
     window.addEventListener("pointermove", onMove, { passive: false });

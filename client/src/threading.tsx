@@ -1505,7 +1505,7 @@ function startMiniResize(
     if (timer !== null) window.clearTimeout(timer);
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
-    window.removeEventListener("pointercancel", onUp);
+    window.removeEventListener("pointercancel", onCancel);
     document.removeEventListener("touchmove", blockScroll);
   };
   const onMove = (ev: PointerEvent) => {
@@ -1552,13 +1552,20 @@ function startMiniResize(
     );
     if (last.w !== startW || last.h !== resize.size.h) resize.onCommit(last);
   };
+  // pointercancel aborts the resize: preview clears, the
+  // miniature keeps its starting size. Only pointerup commits.
+  const onCancel = (ev: PointerEvent) => {
+    if (ev.pointerId !== pointerId) return;
+    cleanup();
+    resize.onPreview(null);
+  };
   const timer = opts.immediate
     ? null
     : window.setTimeout(activate, 300);
   if (opts.immediate) activate();
   window.addEventListener("pointermove", onMove, { passive: false });
   window.addEventListener("pointerup", onUp);
-  window.addEventListener("pointercancel", onUp);
+  window.addEventListener("pointercancel", onCancel);
 }
 
 /** Size badge + drag-to-resize button for the held miniature
@@ -1741,9 +1748,18 @@ function MiniThread({
   const shows = tileShows(thread, w, h ?? 1);
   const art = nodeArt(thread);
   const shortRow = view === "list" || ((h ?? 1) < 1 && w >= 1);
-  const btnPx = view === "list" ? 24 : tiny ? 18 : 22;
-  const btnCount = handlers.onUngroupThread ? 3 : 2;
-  const iconPx = shortRow ? 26 : tiny ? 18 : 30;
+  // Quarter-cell miniature: buttons spread across the full
+  // width at the largest hit target the cell allows (three
+  // buttons incl. remove-from-cloth included), icon/title
+  // shrunk above — persistent, tappable, never overlapping.
+  const quarter = view === "grid" && w < 1 && (h ?? 1) < 1;
+  // Quarter cell carries the two persistent thread buttons
+  // (details + ⋯) at 26px; the remove-from-cloth ✕ is dropped
+  // at this size only (drag out, or ⋯ edit, still ungroups) so
+  // no hit target shrinks below tappable.
+  const btnCount = handlers.onUngroupThread && !quarter ? 3 : 2;
+  const btnPx = view === "list" ? 24 : quarter ? 26 : tiny ? 18 : 22;
+  const iconPx = shortRow ? 26 : quarter ? 14 : tiny ? 18 : 30;
   const showMeta =
     !tiny &&
     (view === "list" ? w >= 1 : w >= 1.5 && (h ?? 1) >= 1.5);
@@ -1814,13 +1830,15 @@ function MiniThread({
         className={`relative flex h-full w-full min-w-0 items-center justify-center overflow-hidden rounded-[10px] ${
           shortRow
             ? "flex-row gap-2 px-1.5 py-1 text-left"
-            : "flex-col gap-0.5 px-1 pt-1 text-center"
+            : quarter
+              ? "flex-col justify-start gap-0 px-0.5 pt-0.5 text-center"
+              : "flex-col gap-0.5 px-1 pt-1 text-center"
         }`}
         style={{
           minHeight: 0,
           ...(shortRow
             ? { paddingRight: btnCount * (btnPx + 4) + 8 }
-            : { paddingBottom: btnPx + 6 }),
+            : { paddingBottom: btnPx + (quarter ? 4 : 6) }),
         }}
         onClick={() => hub.openChat(thread.id)}
       >
@@ -1838,7 +1856,7 @@ function MiniThread({
               className="font-display absolute left-1/2 flex -translate-x-1/2 items-center gap-0.5 truncate rounded-full bg-black/45 px-1.5 py-px font-semibold leading-tight text-white backdrop-blur"
               style={{
                 fontSize: Math.max(10, miniTitleSize(level) - 2),
-                bottom: shortRow ? 4 : btnPx + 8,
+                bottom: shortRow ? 4 : btnPx + (quarter ? 5 : 8),
                 maxWidth: shortRow
                   ? `calc(100% - ${btnCount * (btnPx + 4) + 16}px)`
                   : "calc(100% - 0.5rem)",
@@ -1876,7 +1894,9 @@ function MiniThread({
         className={
           shortRow
             ? "absolute right-1 top-1/2 z-10 flex -translate-y-1/2 items-center gap-1"
-            : "absolute bottom-1 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1"
+            : quarter
+              ? "absolute bottom-0.5 left-0.5 right-0.5 z-10 flex items-center justify-between gap-0.5"
+              : "absolute bottom-1 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1"
         }
       >
         <button
@@ -1901,7 +1921,7 @@ function MiniThread({
         >
           <MoreHorizontal size={Math.round(btnPx * 0.58)} aria-hidden />
         </button>
-        {handlers.onUngroupThread && (
+        {handlers.onUngroupThread && !quarter && (
           <button
             type="button"
             data-tile-button
@@ -3359,17 +3379,30 @@ export function LoomPanel({
   const target = hub.state.nodes.find((n) => n.id === targetId);
   const targetIsRouter = target ? isLoomNode(target) : false;
 
+  // One routing id per weave attempt (same text + target):
+  // retrying after a failure reuses it, so the server can
+  // never deliver the message twice. Editing the text or
+  // picking another target mints a fresh attempt.
+  const weaveAttemptRef = useRef<{ key: string; routingId: string } | null>(
+    null,
+  );
   const weave = useMutation({
     mutationFn: async () => {
       if (!target) throw new Error("Pick a thread or router to weave into first.");
       const mode: "suggested" | "manual" =
         top && target.id === top.node.id ? "suggested" : "manual";
-      const body = targetIsRouter
-        ? `🧶 Delegated from ${nodeDisplayTitle(source)}: weave this into the right thread in your scope — or delegate further down if a nested loom fits better.\n\n${text.trim()}`
-        : text.trim();
-      const sent = await api.sendMessage({ nodeId: target.id, text: body });
-      if (!sent.ok) throw new Error(sent.error ?? "Weaving failed — text kept.");
-      await api.recordLoomRoute({
+      const key = `${source.id}:${target.id}:${text.trim()}`;
+      if (weaveAttemptRef.current?.key !== key) {
+        weaveAttemptRef.current = {
+          key,
+          routingId: `loom-manual-${crypto.randomUUID()}`,
+        };
+      }
+      // Single server-validated operation: scope is checked
+      // before delivery, delivery is exactly-once by
+      // routingId, and the receipt lands in this folder.
+      const routed = await api.routeLoomMessage({
+        routingId: weaveAttemptRef.current.routingId,
         text: text.trim(),
         targetNodeId: target.id,
         loomNodeId: source.id,
@@ -3378,13 +3411,17 @@ export function LoomPanel({
         reason:
           top && target.id === top.node.id ? top.reasons.join("; ") : "picked by hand",
       });
+      if (!routed.ok) {
+        throw new Error(routed.error ?? "Weaving failed — text kept.");
+      }
       return {
         mode,
         title: nodeDisplayTitle(target),
-        delegated: targetIsRouter,
+        delegated: routed.delegated,
       };
     },
     onSuccess: (r) => {
+      weaveAttemptRef.current = null;
       setText("");
       setPickedId(null);
       setError("");

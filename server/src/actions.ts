@@ -4232,6 +4232,415 @@ async function threadLogText(
   return { text, total, included: included.length };
 }
 
+/**
+ * Core chat send, shared by sendMessage and routeLoomMessage.
+ * routeLoomMessage validates loom scope and claims its routing
+ * id before calling this, so delivery itself is scope-checked
+ * and exactly-once; args.routingId is stamped into the stored
+ * message payload so a retry can prove the message already
+ * landed instead of sending a second copy. messageId is the
+ * stored user message (null when nothing was stored).
+ */
+async function sendChatMessage(
+  ctx: Ctx,
+  args: { nodeId: number; text: string; routingId?: string },
+): Promise<{
+  ok: boolean;
+  pending: boolean;
+  error: string | null;
+  messageId: number | null;
+}> {
+  const db = ctx.db<typeof schema>();
+  const [thread] = await db
+    .select()
+    .from(schema.nodes)
+    .where(eq(schema.nodes.id, args.nodeId))
+    .limit(1);
+  if (!thread || thread.kind !== "chat") throw new Error("That chat no longer exists.");
+  const link = threadLink(thread);
+  // Every send invokes the full agent now, so the authority gate
+  // applies to all of them — checked before anything is stored, so
+  // a refused send leaves no orphan message (and nothing queued
+  // for a later sync to deliver as Dayne's).
+  requireAgentAuthority(ctx);
+  // Gang ↔ Nyx is agent-only: Dayne (or Gem Quota) does not post
+  // in it from the hub — Gang and Nyx talk there, sync imports
+  // both sides, and Dayne steers Gang from Main Chat. Refused
+  // before anything is stored, so no Dayne message can queue.
+  if (isAgentCommunicaeNode(thread)) {
+    return {
+      ok: false,
+      pending: false,
+      messageId: null,
+      error:
+        "Gang ↔ Nyx is agent-only — messages aren't sent from here. Talk to Gang in Main Chat; both Gang and Nyx sides import here on sync.",
+    };
+  }
+  // Linked/peer threads deliver through the agent bridge; a Court
+  // thread is never delivered or synced out of this hub — the
+  // agent just replies in-thread like a local chat.
+  const deliver =
+    (link.linked || Boolean(link.peer)) && !link.court && !loomTierOf(thread);
+  const [sent] = await db
+    .insert(schema.messages)
+    .values({
+      nodeId: args.nodeId,
+      role: "user",
+      body: args.text,
+      payload: JSON.stringify(
+        deliver
+          ? {
+              origin: "space",
+              syncState: "queued",
+              // Main Chat has no post-as-Dayne route: the message
+              // goes to Gang via agent task to act on.
+              ...(isMainChatRow(thread) && !link.peer
+                ? { delivery: "gang-queue" }
+                : {}),
+            }
+          : {
+              origin: "space",
+              syncState: "local",
+              ...(args.routingId ? { routingId: args.routingId } : {}),
+            },
+      ),
+    })
+    .returning({ id: schema.messages.id });
+  const titlePatch =
+    thread.title === "New chat" || thread.title === "New thread"
+      ? { title: args.text.slice(0, 60) }
+      : {};
+  await db
+    .update(schema.nodes)
+    .set({ ...titlePatch, updatedAt: new Date() })
+    .where(eq(schema.nodes.id, args.nodeId));
+
+  if (deliver) {
+    await refreshQueuedCount(ctx, args.nodeId);
+    const r = await dispatchChatSync(
+      ctx,
+      thread,
+      link.peer ? `message to ${link.peerLabel}` : "message to linked chat",
+      `muse-send-${args.nodeId}-${sent?.id ?? Date.now()}`,
+    );
+    ctx.invalidateQueries();
+    // The message stays queued even if dispatch failed; Sync now retries.
+    return r.ok
+      ? { ok: true, pending: true, error: null, messageId: sent?.id ?? null }
+      : {
+          ok: true,
+          pending: true,
+          messageId: sent?.id ?? null,
+          error: `Queued, but delivery couldn't start: ${r.error}. It will go on the next sync.`,
+        };
+  }
+
+  const history = await db
+    .select()
+    .from(schema.messages)
+    .where(eq(schema.messages.nodeId, args.nodeId))
+    .orderBy(desc(schema.messages.createdAt), desc(schema.messages.id))
+    .limit(24);
+  const transcript = history
+    .reverse()
+    .filter((m) => m.state === "done" && (m.body || m.kind !== "text"))
+    .map((m) =>
+      m.kind !== "text"
+        ? `${m.role === "user" ? "Dayne" : "Muse"}: ${cardSummary(m.kind, m.payload)}`
+        : `${m.role === "user" ? "Dayne" : "Muse"}: ${m.body}`,
+    )
+    .join("\n\n");
+
+  // Local thread: hand the conversation to the full agent.
+  const [pending] = await db
+    .insert(schema.messages)
+    .values({ nodeId: args.nodeId, role: "assistant", body: "", state: "pending" })
+    .returning({ id: schema.messages.id });
+  const messageId = pending?.id ?? 0;
+  const loomTier = loomTierOf(thread);
+  await upsertWork(ctx, {
+    nodeId: args.nodeId,
+    title: args.text.slice(0, 90),
+    status: "working",
+    detail: loomTier
+      ? "Routing to the right thread in this folder…"
+      : "Agent is on it — full Muse privileges, including edits.",
+    source: "agent",
+    externalKey: `msg:${messageId}`,
+  });
+  // A loom is a folder you can talk to: the agent routes the
+  // message automatically to the relevant thread in scope,
+  // receipts it, and confirms in the folder. It does not
+  // answer the message in the folder itself.
+  let loomTask: string | null = null;
+  if (loomTier) {
+    const [clothRows, chatRows] = await Promise.all([
+      db.select().from(schema.cloths),
+      db.select().from(schema.nodes).where(eq(schema.nodes.kind, "chat")),
+    ]);
+    const scopeClothId = loomClothIdOf(thread);
+    const scopeCloth = clothRows.find((c) => c.id === scopeClothId);
+    const scope =
+      loomTier === "omniloom" || scopeClothId === null
+        ? null
+        : descendantClothIds(clothRows, scopeClothId);
+    const clothName = new Map(clothRows.map((c) => [c.id, c.name]));
+    const inScope = (n: NodeRow) => {
+      if (scope === null) return loomTier === "omniloom";
+      const cid = parseMeta(n.meta).clothId;
+      return typeof cid === "number" && scope.has(cid);
+    };
+    // Every in-scope thread is a candidate — no truncation cap
+    // (the old slice(0, 80) silently hid older threads from the
+    // router). Keyword relevance to the message orders the list
+    // so likely fits come first; recency breaks ties.
+    const routeTokens = [
+      ...new Set(
+        args.text
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter((t) => t.length > 2),
+      ),
+    ];
+    const relevance = (n: NodeRow) => {
+      const title = n.title.toLowerCase();
+      const body = n.body.toLowerCase();
+      const cid = parseMeta(n.meta).clothId;
+      const folder =
+        typeof cid === "number" ? (clothName.get(cid) ?? "").toLowerCase() : "";
+      let score = 0;
+      for (const t of routeTokens) {
+        if (title.includes(t)) score += 3;
+        if (folder.includes(t)) score += 2;
+        if (body.includes(t)) score += 1;
+      }
+      return score;
+    };
+    const scopeThreads = chatRows
+      .filter(
+        (n) =>
+          !n.archived &&
+          loomTierOf(n) === null &&
+          !isAgentCommunicaeNode(n) &&
+          !threadLink(n).court &&
+          inScope(n),
+      )
+      .sort(
+        (a, b) =>
+          relevance(b) - relevance(a) ||
+          b.updatedAt.getTime() - a.updatedAt.getTime(),
+      );
+    const delegates = chatRows.filter((n) => {
+      const t = loomTierOf(n);
+      if (t === null || t === "omniloom" || n.id === thread.id) return false;
+      const cid = loomClothIdOf(n);
+      return (
+        cid !== null &&
+        cid !== scopeClothId &&
+        (scope === null || scope.has(cid))
+      );
+    });
+    const folderName = scopeCloth
+      ? `the “${scopeCloth.name}” ${scopeCloth.kind} folder`
+      : "the Omniloom (the folder over everything)";
+    const threadLines =
+      scopeThreads.length > 0
+        ? scopeThreads
+            .map((n) => {
+              const cid = parseMeta(n.meta).clothId;
+              const where =
+                typeof cid === "number" && clothName.has(cid)
+                  ? ` in folder “${clothName.get(cid)}”`
+                  : "";
+              return `- node ${n.id}: “${n.title}”${where}; recipients ${recipientsOf(n).join(", ")}`;
+            })
+            .join("\n")
+        : "(no threads in scope)";
+    const delegateLines =
+      delegates.length > 0
+        ? delegates
+            .map(
+              (n) =>
+                `- node ${n.id}: folder “${clothName.get(loomClothIdOf(n) ?? -1) ?? n.title}” (delegate only if that folder is clearly a better home than any direct thread)`,
+            )
+            .join("\n")
+        : "(none)";
+    loomTask = [
+      `Dayne is talking to ${folderName} inside his "Mwa" hub Space (slug: mwa-dev), folder conversation node ${args.nodeId}. A loom is a folder you can talk to: your job is to route his latest message automatically to the relevant thread inside — not to answer it in the folder.`,
+      FULL_PRIVILEGE_INSTRUCTIONS,
+      `Latest message to route (verbatim): ${JSON.stringify(args.text)}`,
+      `Threads in scope (${scopeThreads.length} total, all listed, best keyword matches first; the only direct targets — never route outside this list, never to Court or Gang ↔ Nyx):\n${threadLines}`,
+      `Nested folders you may delegate to instead:\n${delegateLines}`,
+      [
+        `Routing rules:`,
+        `1. If the message is about the folder/routing/its contents itself (e.g. asking what is in here), answer it in the folder via appendAgentReply {"nodeId": ${args.nodeId}, "messageId": ${messageId}, "reply": "..."} and route nothing.`,
+        `2. Otherwise pick the single best-fitting thread above. You may inspect a candidate's recent history (getThread action) when the title alone is ambiguous. Prefer a direct thread; delegate to a nested folder only when it is clearly the better home.`,
+        `3. Deliver it by calling the routeLoomMessage action ONCE with {"routingId": "loom-auto-${messageId}", "loomNodeId": ${args.nodeId}, "targetNodeId": <target node id>, "text": <Dayne's message verbatim>, "mode": "auto", "reason": "<one short reason>", "alreadyInLoom": true}. That one call validates the target is inside this folder's scope BEFORE delivering, delivers/acts in the target thread by its own routing, and writes the receipt here — do not sendMessage or recordLoomRoute separately. If the latest message starts with a "🧶 Delegated from" header, route only the part after the blank line, verbatim. If the call errors or you must retry, reuse the exact same routingId: a retry can never deliver twice, and an out-of-scope target is refused before anything is sent.`,
+        `4. Then confirm in the folder via appendAgentReply {"nodeId": ${args.nodeId}, "messageId": ${messageId}, "reply": "🧶 Routed to \" <thread title> \" — <short reason>."}. Do not answer the message's content in the folder; the target thread handles it.`,
+        `5. If no thread in scope fits, or scope is empty, send nothing anywhere: appendAgentReply in the folder saying plainly that nothing in ${folderName} fits, naming the closest options, and ask where it should go (or whether to file/create a thread). Never force a message into the wrong thread, and never claim a route that did not happen.`,
+      ].join("\n"),
+      ``,
+      `Folder conversation so far:`,
+      transcript,
+    ].join("\n");
+  }
+  const task = loomTask ?? [
+    `Dayne is chatting with you inside his "Mwa" hub Space (slug: mwa-dev), thread "${thread.title}" (node ${args.nodeId}). This is a real Muse chat with him, not a sandbox.`,
+    FULL_PRIVILEGE_INSTRUCTIONS,
+    `Act on his latest message: answer it, and if it asks for an edit, a build, a send or any other action, do that work now. When your reply is ready, save it by calling the appendAgentReply action of the muse space with arguments {"nodeId": ${args.nodeId}, "messageId": ${messageId}, "reply": "<your full reply text in Markdown>"}. That callback is how the reply reaches the thread; do not just answer in this task.`,
+    CARD_INSTRUCTIONS,
+    WORK_INSTRUCTIONS,
+    ``,
+    `Thread so far:`,
+    transcript,
+  ].join("\n");
+  const result = await ctx.agent.spawnTask(task, {
+    expectsAction: "appendAgentReply",
+    dedupeKey: `muse-chat-${args.nodeId}-${messageId}`,
+  });
+  if (!result.ok) {
+    await db
+      .update(schema.messages)
+      .set({ state: "failed", body: `Agent task couldn't start: ${result.error}` })
+      .where(eq(schema.messages.id, messageId));
+    await upsertWork(ctx, {
+      nodeId: args.nodeId,
+      title: args.text.slice(0, 90),
+      status: "failed",
+      detail: `Agent task couldn't start: ${result.error}`,
+      externalKey: `msg:${messageId}`,
+    });
+    ctx.invalidateQueries();
+    return { ok: false, pending: false, error: result.error, messageId: sent?.id ?? null };
+  }
+  ctx.invalidateQueries();
+  return { ok: true, pending: true, error: null, messageId: sent?.id ?? null };
+}
+
+/**
+ * Scope gate for loom routing, shared by routeLoomMessage
+ * (enforced BEFORE delivery) and recordLoomRoute (receipt-only
+ * legacy path). Throws with a plain reason when the target is
+ * outside the router's scope; nothing has been sent at that
+ * point, so a refused route delivers nothing.
+ */
+async function validateLoomTarget(
+  ctx: Ctx,
+  loomNodeId: number | null,
+  targetNodeId: number,
+): Promise<{
+  loom: NodeRow;
+  target: NodeRow;
+  tier: LoomTier;
+  delegated: boolean;
+}> {
+  const db = ctx.db<typeof schema>();
+  const chats = await db
+    .select()
+    .from(schema.nodes)
+    .where(eq(schema.nodes.kind, "chat"));
+  const loom =
+    loomNodeId !== null
+      ? chats.find((n) => n.id === loomNodeId && loomTierOf(n) !== null)
+      : chats.find((n) => loomTierOf(n) === "omniloom");
+  const target = chats.find((n) => n.id === targetNodeId);
+  if (!loom) {
+    throw new Error("That router chat doesn't exist yet — open it first.");
+  }
+  if (
+    !target ||
+    target.id === loom.id ||
+    target.archived ||
+    isAgentCommunicaeNode(target) ||
+    threadLink(target).court
+  ) {
+    throw new Error("That thread can't be woven into from this router.");
+  }
+  const tier = loomTierOf(loom) ?? "omniloom";
+  const scopeClothId = loomClothIdOf(loom);
+  const targetTier = loomTierOf(target);
+  const delegated = targetTier !== null;
+  if (tier !== "omniloom") {
+    if (scopeClothId === null) {
+      throw new Error("This router's cloth/tapestry was unpicked, so it has no scope to route within — drag the loom onto a cloth or tapestry to make a scoped router.");
+    }
+    const clothRows = await db.select().from(schema.cloths);
+    const scope = descendantClothIds(clothRows, scopeClothId);
+    if (delegated) {
+      const targetClothId = loomClothIdOf(target);
+      if (
+        targetTier === "omniloom" ||
+        targetClothId === null ||
+        targetClothId === scopeClothId ||
+        !scope.has(targetClothId)
+      ) {
+        throw new Error("Delegation goes downward: this router can only hand off to a loom or superloom nested inside its own cloth/tapestry.");
+      }
+    } else {
+      const targetClothId = parseMeta(target.meta).clothId;
+      if (typeof targetClothId !== "number" || !scope.has(targetClothId)) {
+        throw new Error(`That thread isn't in this ${tier === "superloom" ? "tapestry" : "cloth"}'s scope — file it into one of its cloths first, or route from the Omniloom.`);
+      }
+    }
+  } else if (delegated && targetTier === "omniloom") {
+    throw new Error("The Omniloom delegates to looms and superlooms, not to itself.");
+  }
+  return { loom, target, tier, delegated };
+}
+
+/** Routing receipt in the source folder (+ a copy of the routed
+ *  message unless it was already sent in the folder). Returns
+ *  the receipt message id. */
+async function writeLoomReceipt(
+  ctx: Ctx,
+  args: {
+    loom: NodeRow;
+    target: NodeRow;
+    delegated: boolean;
+    mode: "suggested" | "auto" | "manual";
+    score: number;
+    reason: string;
+    text: string;
+    alreadyInLoom: boolean;
+    routingId?: string;
+  },
+): Promise<number | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .insert(schema.messages)
+    .values([
+      ...(args.alreadyInLoom
+        ? []
+        : [
+            {
+              nodeId: args.loom.id,
+              role: "user" as const,
+              body: args.text,
+              payload: JSON.stringify({
+                origin: "loom",
+                syncState: "local",
+                ...(args.routingId ? { routingId: args.routingId } : {}),
+              }),
+            },
+          ]),
+      {
+        nodeId: args.loom.id,
+        role: "system" as const,
+        body: `${args.delegated ? "Delegated to folder" : "Routed to"} “${args.target.title}” (${args.mode}${args.score > 0 ? `, match ${Math.round(args.score)}` : ""})${args.reason ? ` — ${args.reason}` : ""}.`,
+        payload: JSON.stringify({
+          origin: "loom-receipt",
+          ...(args.routingId ? { routingId: args.routingId } : {}),
+        }),
+      },
+    ])
+    .returning({ id: schema.messages.id });
+  await db
+    .update(schema.nodes)
+    .set({ updatedAt: new Date() })
+    .where(eq(schema.nodes.id, args.loom.id));
+  return rows[rows.length - 1]?.id ?? null;
+}
+
 export const Actions = {
   getState: defineAction({
     description:
@@ -4833,244 +5242,15 @@ export const Actions = {
 
   sendMessage: defineAction({
     description:
-      "Sends a chat message — always to Dayne's full Muse agent (tools, memory, connectors, space editing); there is no fast/model mode and no send-mode toggle. Routing is automatic by thread: a local thread hands the conversation to the agent, who replies in-thread via appendAgentReply; a thread linked to a real Muse chat, or a peer thread with another Muse, queues the message for the agent to deliver two-way (into the real chat / to the peer) and import any reply. A loom/folder thread (cloth, tapestry or Omniloom) routes automatically: the agent picks the relevant thread in the folder's scope, sends the message there verbatim via sendMessage, receipts it via recordLoomRoute, and confirms in the folder — or says plainly in the folder when nothing fits. Only Dayne (or Gem Quota, granted owner tasks) can invoke the agent this way.",
+      "Sends a chat message — always to Dayne's full Muse agent (tools, memory, connectors, space editing); there is no fast/model mode and no send-mode toggle. Routing is automatic by thread: a local thread hands the conversation to the agent, who replies in-thread via appendAgentReply; a thread linked to a real Muse chat, or a peer thread with another Muse, queues the message for the agent to deliver two-way (into the real chat / to the peer) and import any reply. A loom/folder thread (cloth, tapestry or Omniloom) routes automatically: the agent picks the relevant thread in the folder's scope and delivers through routeLoomMessage (server-validated scope, exactly-once by routing id, receipt included), then confirms in the folder — or says plainly in the folder when nothing fits. Only Dayne (or Gem Quota, granted owner tasks) can invoke the agent this way.",
     request: z.object({
       nodeId: z.number().int(),
       text: z.string().trim().min(1).max(20000),
     }),
     response: z.object({ ok: z.boolean(), pending: z.boolean(), error: z.string().nullable() }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const [thread] = await db
-        .select()
-        .from(schema.nodes)
-        .where(eq(schema.nodes.id, args.nodeId))
-        .limit(1);
-      if (!thread || thread.kind !== "chat") throw new Error("That chat no longer exists.");
-      const link = threadLink(thread);
-      // Every send invokes the full agent now, so the authority gate
-      // applies to all of them — checked before anything is stored, so
-      // a refused send leaves no orphan message (and nothing queued
-      // for a later sync to deliver as Dayne's).
-      requireAgentAuthority(ctx);
-      // Gang ↔ Nyx is agent-only: Dayne (or Gem Quota) does not post
-      // in it from the hub — Gang and Nyx talk there, sync imports
-      // both sides, and Dayne steers Gang from Main Chat. Refused
-      // before anything is stored, so no Dayne message can queue.
-      if (isAgentCommunicaeNode(thread)) {
-        return {
-          ok: false,
-          pending: false,
-          error:
-            "Gang ↔ Nyx is agent-only — messages aren't sent from here. Talk to Gang in Main Chat; both Gang and Nyx sides import here on sync.",
-        };
-      }
-      // Linked/peer threads deliver through the agent bridge; a Court
-      // thread is never delivered or synced out of this hub — the
-      // agent just replies in-thread like a local chat.
-      const deliver =
-        (link.linked || Boolean(link.peer)) && !link.court && !loomTierOf(thread);
-      const [sent] = await db
-        .insert(schema.messages)
-        .values({
-          nodeId: args.nodeId,
-          role: "user",
-          body: args.text,
-          payload: JSON.stringify(
-            deliver
-              ? {
-                  origin: "space",
-                  syncState: "queued",
-                  // Main Chat has no post-as-Dayne route: the message
-                  // goes to Gang via agent task to act on.
-                  ...(isMainChatRow(thread) && !link.peer
-                    ? { delivery: "gang-queue" }
-                    : {}),
-                }
-              : { origin: "space", syncState: "local" },
-          ),
-        })
-        .returning({ id: schema.messages.id });
-      const titlePatch =
-        thread.title === "New chat" || thread.title === "New thread"
-          ? { title: args.text.slice(0, 60) }
-          : {};
-      await db
-        .update(schema.nodes)
-        .set({ ...titlePatch, updatedAt: new Date() })
-        .where(eq(schema.nodes.id, args.nodeId));
-
-      if (deliver) {
-        await refreshQueuedCount(ctx, args.nodeId);
-        const r = await dispatchChatSync(
-          ctx,
-          thread,
-          link.peer ? `message to ${link.peerLabel}` : "message to linked chat",
-          `muse-send-${args.nodeId}-${sent?.id ?? Date.now()}`,
-        );
-        ctx.invalidateQueries();
-        // The message stays queued even if dispatch failed; Sync now retries.
-        return r.ok
-          ? { ok: true, pending: true, error: null }
-          : {
-              ok: true,
-              pending: true,
-              error: `Queued, but delivery couldn't start: ${r.error}. It will go on the next sync.`,
-            };
-      }
-
-      const history = await db
-        .select()
-        .from(schema.messages)
-        .where(eq(schema.messages.nodeId, args.nodeId))
-        .orderBy(desc(schema.messages.createdAt), desc(schema.messages.id))
-        .limit(24);
-      const transcript = history
-        .reverse()
-        .filter((m) => m.state === "done" && (m.body || m.kind !== "text"))
-        .map((m) =>
-          m.kind !== "text"
-            ? `${m.role === "user" ? "Dayne" : "Muse"}: ${cardSummary(m.kind, m.payload)}`
-            : `${m.role === "user" ? "Dayne" : "Muse"}: ${m.body}`,
-        )
-        .join("\n\n");
-
-      // Local thread: hand the conversation to the full agent.
-      const [pending] = await db
-        .insert(schema.messages)
-        .values({ nodeId: args.nodeId, role: "assistant", body: "", state: "pending" })
-        .returning({ id: schema.messages.id });
-      const messageId = pending?.id ?? 0;
-      const loomTier = loomTierOf(thread);
-      await upsertWork(ctx, {
-        nodeId: args.nodeId,
-        title: args.text.slice(0, 90),
-        status: "working",
-        detail: loomTier
-          ? "Routing to the right thread in this folder…"
-          : "Agent is on it — full Muse privileges, including edits.",
-        source: "agent",
-        externalKey: `msg:${messageId}`,
-      });
-      // A loom is a folder you can talk to: the agent routes the
-      // message automatically to the relevant thread in scope,
-      // receipts it, and confirms in the folder. It does not
-      // answer the message in the folder itself.
-      let loomTask: string | null = null;
-      if (loomTier) {
-        const [clothRows, chatRows] = await Promise.all([
-          db.select().from(schema.cloths),
-          db.select().from(schema.nodes).where(eq(schema.nodes.kind, "chat")),
-        ]);
-        const scopeClothId = loomClothIdOf(thread);
-        const scopeCloth = clothRows.find((c) => c.id === scopeClothId);
-        const scope =
-          loomTier === "omniloom" || scopeClothId === null
-            ? null
-            : descendantClothIds(clothRows, scopeClothId);
-        const clothName = new Map(clothRows.map((c) => [c.id, c.name]));
-        const inScope = (n: NodeRow) => {
-          if (scope === null) return loomTier === "omniloom";
-          const cid = parseMeta(n.meta).clothId;
-          return typeof cid === "number" && scope.has(cid);
-        };
-        const scopeThreads = chatRows
-          .filter(
-            (n) =>
-              !n.archived &&
-              loomTierOf(n) === null &&
-              !isAgentCommunicaeNode(n) &&
-              !threadLink(n).court &&
-              inScope(n),
-          )
-          .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())
-          .slice(0, 80);
-        const delegates = chatRows.filter((n) => {
-          const t = loomTierOf(n);
-          if (t === null || t === "omniloom" || n.id === thread.id) return false;
-          const cid = loomClothIdOf(n);
-          return (
-            cid !== null &&
-            cid !== scopeClothId &&
-            (scope === null || scope.has(cid))
-          );
-        });
-        const folderName = scopeCloth
-          ? `the “${scopeCloth.name}” ${scopeCloth.kind} folder`
-          : "the Omniloom (the folder over everything)";
-        const threadLines =
-          scopeThreads.length > 0
-            ? scopeThreads
-                .map((n) => {
-                  const cid = parseMeta(n.meta).clothId;
-                  const where =
-                    typeof cid === "number" && clothName.has(cid)
-                      ? ` in folder “${clothName.get(cid)}”`
-                      : "";
-                  return `- node ${n.id}: “${n.title}”${where}; recipients ${recipientsOf(n).join(", ")}`;
-                })
-                .join("\n")
-            : "(no threads in scope)";
-        const delegateLines =
-          delegates.length > 0
-            ? delegates
-                .map(
-                  (n) =>
-                    `- node ${n.id}: folder “${clothName.get(loomClothIdOf(n) ?? -1) ?? n.title}” (delegate only if that folder is clearly a better home than any direct thread)`,
-                )
-                .join("\n")
-            : "(none)";
-        loomTask = [
-          `Dayne is talking to ${folderName} inside his "Mwa" hub Space (slug: mwa-dev), folder conversation node ${args.nodeId}. A loom is a folder you can talk to: your job is to route his latest message automatically to the relevant thread inside — not to answer it in the folder.`,
-          FULL_PRIVILEGE_INSTRUCTIONS,
-          `Latest message to route (verbatim): ${JSON.stringify(args.text)}`,
-          `Threads in scope (the only direct targets; never route outside this list, never to Court or Gang ↔ Nyx):\n${threadLines}`,
-          `Nested folders you may delegate to instead:\n${delegateLines}`,
-          [
-            `Routing rules:`,
-            `1. If the message is about the folder/routing/its contents itself (e.g. asking what is in here), answer it in the folder via appendAgentReply {"nodeId": ${args.nodeId}, "messageId": ${messageId}, "reply": "..."} and route nothing.`,
-            `2. Otherwise pick the single best-fitting thread above. You may inspect a candidate's recent history (getThread action) when the title alone is ambiguous. Prefer a direct thread; delegate to a nested folder only when it is clearly the better home.`,
-            `3. Send the message there exactly once by calling the sendMessage action with {"nodeId": <target node id>, "text": <Dayne's message verbatim>}. If the latest message starts with a "🧶 Delegated from" header, route only the part after the blank line, verbatim. That send delivers/acts in the target thread by its own routing.`,
-            `4. Only after that send succeeds, receipt it by calling recordLoomRoute with {"text": <the routed text>, "targetNodeId": <target node id>, "loomNodeId": ${args.nodeId}, "mode": "auto", "reason": "<one short reason>", "alreadyInLoom": true}.`,
-            `5. Then confirm in the folder via appendAgentReply {"nodeId": ${args.nodeId}, "messageId": ${messageId}, "reply": "🧶 Routed to \" <thread title> \" — <short reason>."}. Do not answer the message's content in the folder; the target thread handles it.`,
-            `6. If no thread in scope fits, or scope is empty, send nothing anywhere: appendAgentReply in the folder saying plainly that nothing in ${folderName} fits, naming the closest options, and ask where it should go (or whether to file/create a thread). Never force a message into the wrong thread, and never claim a route that did not happen.`,
-          ].join("\n"),
-          ``,
-          `Folder conversation so far:`,
-          transcript,
-        ].join("\n");
-      }
-      const task = loomTask ?? [
-        `Dayne is chatting with you inside his "Mwa" hub Space (slug: mwa-dev), thread "${thread.title}" (node ${args.nodeId}). This is a real Muse chat with him, not a sandbox.`,
-        FULL_PRIVILEGE_INSTRUCTIONS,
-        `Act on his latest message: answer it, and if it asks for an edit, a build, a send or any other action, do that work now. When your reply is ready, save it by calling the appendAgentReply action of the muse space with arguments {"nodeId": ${args.nodeId}, "messageId": ${messageId}, "reply": "<your full reply text in Markdown>"}. That callback is how the reply reaches the thread; do not just answer in this task.`,
-        CARD_INSTRUCTIONS,
-        WORK_INSTRUCTIONS,
-        ``,
-        `Thread so far:`,
-        transcript,
-      ].join("\n");
-      const result = await ctx.agent.spawnTask(task, {
-        expectsAction: "appendAgentReply",
-        dedupeKey: `muse-chat-${args.nodeId}-${messageId}`,
-      });
-      if (!result.ok) {
-        await db
-          .update(schema.messages)
-          .set({ state: "failed", body: `Agent task couldn't start: ${result.error}` })
-          .where(eq(schema.messages.id, messageId));
-        await upsertWork(ctx, {
-          nodeId: args.nodeId,
-          title: args.text.slice(0, 90),
-          status: "failed",
-          detail: `Agent task couldn't start: ${result.error}`,
-          externalKey: `msg:${messageId}`,
-        });
-        ctx.invalidateQueries();
-        return { ok: false, pending: false, error: result.error };
-      }
-      ctx.invalidateQueries();
-      return { ok: true, pending: true, error: null };
+      const r = await sendChatMessage(ctx, args);
+      return { ok: r.ok, pending: r.pending, error: r.error };
     },
   }),
 
@@ -8768,10 +8948,16 @@ export const Actions = {
     },
   }),
 
-  recordLoomRoute: defineAction({
+  routeLoomMessage: defineAction({
     description:
-      "Receipts a folder route: appends a routing receipt (target, suggested/auto/manual, match score and reasons) to the source folder conversation (loomNodeId; omitted = the Omniloom), plus a copy of the routed message unless alreadyInLoom (the message was sent in the folder itself, the automatic-routing path). The target may be a thread in the folder's scope or a folder nested below it (delegation). Out-of-scope targets are refused. The message itself is sent into the target separately via sendMessage, so delivery routing stays the target's own.",
+      "Routes one message from a folder conversation (loomNodeId; omitted = the Omniloom) into a target thread in that folder's scope, or delegates to a folder nested below it. This is the ONLY delivery path for loom routing: scope is validated server-side BEFORE anything is sent (out-of-scope, Court, Gang ↔ Nyx and archived targets are refused with nothing delivered), the stable routingId is claimed in the loom_routes ledger before delivery so a retry with the same routingId can never deliver twice, delivery then happens by the target thread's own routing, and the receipt is written in the source folder as part of the same operation. Reusing a routingId for a different loom/target/text is refused. alreadyInLoom=true when the message was already sent in the folder itself (automatic routing), so the receipt carries no duplicate copy.",
     request: z.object({
+      routingId: z
+        .string()
+        .trim()
+        .min(8)
+        .max(128)
+        .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/),
       text: z.string().trim().min(1).max(20000),
       targetNodeId: z.number().int(),
       loomNodeId: z.number().int().nullable().default(null),
@@ -8782,78 +8968,221 @@ export const Actions = {
     }),
     response: z.object({
       ok: z.boolean(),
-      loomChatId: z.number(),
+      pending: z.boolean(),
+      error: z.string().nullable(),
+      duplicate: z.boolean(),
       delegated: z.boolean(),
+      loomChatId: z.number(),
+      targetNodeId: z.number(),
+      routingId: z.string(),
     }),
     async handler(ctx, args) {
+      // Authority first: no ledger claim, receipt or delivery
+      // for anyone but Dayne/Gem (same gate as sendMessage).
+      requireAgentAuthority(ctx);
       const db = ctx.db<typeof schema>();
-      const chats = await db
+      // 1. Scope first: refuse before claiming or delivering.
+      const { loom, target, delegated } = await validateLoomTarget(
+        ctx,
+        args.loomNodeId,
+        args.targetNodeId,
+      );
+      const done = (duplicate: boolean, error: string | null = null) => ({
+        ok: error === null,
+        pending: false,
+        error,
+        duplicate,
+        delegated,
+        loomChatId: loom.id,
+        targetNodeId: target.id,
+        routingId: args.routingId,
+      });
+      const finalize = async (
+        routeRowId: number,
+        targetMessageId: number | null,
+        duplicate: boolean,
+        error: string | null,
+      ) => {
+        const [row] = await db
+          .select()
+          .from(schema.loomRoutes)
+          .where(eq(schema.loomRoutes.id, routeRowId))
+          .limit(1);
+        let receiptId = row?.receiptMessageId ?? null;
+        if (receiptId === null) {
+          receiptId = await writeLoomReceipt(ctx, {
+            loom,
+            target,
+            delegated,
+            mode: args.mode,
+            score: args.score,
+            reason: args.reason,
+            text: args.text,
+            alreadyInLoom: args.alreadyInLoom,
+            routingId: args.routingId,
+          });
+        }
+        await db
+          .update(schema.loomRoutes)
+          .set({
+            status: "delivered",
+            targetMessageId,
+            receiptMessageId: receiptId,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.loomRoutes.id, routeRowId));
+        ctx.invalidateQueries();
+        return { ...done(duplicate, error), pending: error === null };
+      };
+
+      // 2. Claim the routing id (unique) before delivery; a
+      //    retry finds the existing claim instead.
+      let [route] = await db
         .select()
-        .from(schema.nodes)
-        .where(eq(schema.nodes.kind, "chat"));
-      const loom =
-        args.loomNodeId !== null
-          ? chats.find((n) => n.id === args.loomNodeId && loomTierOf(n) !== null)
-          : chats.find((n) => loomTierOf(n) === "omniloom");
-      const target = chats.find((n) => n.id === args.targetNodeId);
-      if (!loom) {
-        throw new Error("That router chat doesn't exist yet — open it first.");
-      }
-      if (!target || target.id === loom.id || isAgentCommunicaeNode(target) || threadLink(target).court) {
-        throw new Error("That thread can't be woven into from this router.");
-      }
-      const tier = loomTierOf(loom) ?? "omniloom";
-      const scopeClothId = loomClothIdOf(loom);
-      const targetTier = loomTierOf(target);
-      const delegated = targetTier !== null;
-      if (tier !== "omniloom") {
-        if (scopeClothId === null) {
-          throw new Error("This router's cloth/tapestry was unpicked, so it has no scope to route within — drag the loom onto a cloth or tapestry to make a scoped router.");
+        .from(schema.loomRoutes)
+        .where(eq(schema.loomRoutes.routingId, args.routingId))
+        .limit(1);
+      if (!route) {
+        try {
+          [route] = await db
+            .insert(schema.loomRoutes)
+            .values({
+              routingId: args.routingId,
+              loomNodeId: loom.id,
+              targetNodeId: target.id,
+              mode: args.mode,
+              score: args.score,
+              reason: args.reason,
+              text: args.text,
+              status: "claimed",
+            })
+            .returning();
+        } catch {
+          // Lost a claim race: the winner's row is the claim.
+          [route] = await db
+            .select()
+            .from(schema.loomRoutes)
+            .where(eq(schema.loomRoutes.routingId, args.routingId))
+            .limit(1);
         }
-        const clothRows = await db.select().from(schema.cloths);
-        const scope = descendantClothIds(clothRows, scopeClothId);
-        if (delegated) {
-          const targetClothId = loomClothIdOf(target);
-          if (
-            targetTier === "omniloom" ||
-            targetClothId === null ||
-            targetClothId === scopeClothId ||
-            !scope.has(targetClothId)
-          ) {
-            throw new Error("Delegation goes downward: this router can only hand off to a loom or superloom nested inside its own cloth/tapestry.");
-          }
-        } else {
-          const targetClothId = parseMeta(target.meta).clothId;
-          if (typeof targetClothId !== "number" || !scope.has(targetClothId)) {
-            throw new Error(`That thread isn't in this ${tier === "superloom" ? "tapestry" : "cloth"}'s scope — file it into one of its cloths first, or route from the Omniloom.`);
-          }
-        }
-      } else if (delegated && targetTier === "omniloom") {
-        throw new Error("The Omniloom delegates to looms and superlooms, not to itself.");
       }
-      await db.insert(schema.messages).values([
-        ...(args.alreadyInLoom
-          ? []
-          : [
-              {
-                nodeId: loom.id,
-                role: "user" as const,
-                body: args.text,
-                payload: JSON.stringify({ origin: "loom", syncState: "local" }),
-              },
-            ]),
-        {
-          nodeId: loom.id,
-          role: "system" as const,
-          body: `${delegated ? "Delegated to folder" : "Routed to"} “${target.title}” (${args.mode}${args.score > 0 ? `, match ${Math.round(args.score)}` : ""})${args.reason ? ` — ${args.reason}` : ""}.`,
-        },
-      ]);
-      await db
-        .update(schema.nodes)
-        .set({ updatedAt: new Date() })
-        .where(eq(schema.nodes.id, loom.id));
+      if (!route) throw new Error("Routing claim failed — try again.");
+      if (
+        route.loomNodeId !== loom.id ||
+        route.targetNodeId !== target.id ||
+        route.text !== args.text
+      ) {
+        throw new Error(
+          "That routingId was already used for a different route — mint a new one for a new message.",
+        );
+      }
+      if (route.status === "delivered") {
+        // Exactly-once: already delivered + receipted.
+        if (route.receiptMessageId === null) {
+          return finalize(route.id, route.targetMessageId, true, null);
+        }
+        return { ...done(true), pending: false };
+      }
+      // A previous attempt may have stored the target message
+      // and then died before finalizing: the routingId stamped
+      // in its payload proves delivery, so finalize instead of
+      // sending a second copy.
+      const prior = await db
+        .select({ id: schema.messages.id, payload: schema.messages.payload })
+        .from(schema.messages)
+        .where(eq(schema.messages.nodeId, target.id))
+        .orderBy(desc(schema.messages.id))
+        .limit(50);
+      const landed = prior.find(
+        (m) => parseMeta(m.payload).routingId === args.routingId,
+      );
+      if (landed) return finalize(route.id, landed.id, true, null);
+
+      // 3. Deliver by the target's own routing. Delegation
+      //    wraps server-side so the nested folder's router sees
+      //    the same header whichever caller routed it.
+      const deliveryText = delegated
+        ? `🧶 Delegated from ${loom.title}: weave this into the right thread in your scope — or delegate further down if a nested loom fits better.\n\n${args.text}`
+        : args.text;
+      const sent = await sendChatMessage(ctx, {
+        nodeId: target.id,
+        text: deliveryText,
+        routingId: args.routingId,
+      });
+      if (sent.messageId === null) {
+        // Nothing was stored in the target: mark failed so the
+        // same routingId may retry the delivery.
+        await db
+          .update(schema.loomRoutes)
+          .set({ status: "failed", updatedAt: new Date() })
+          .where(eq(schema.loomRoutes.id, route.id));
+        ctx.invalidateQueries();
+        return done(false, sent.error ?? "Routing failed — nothing was sent.");
+      }
+      // Stored exactly once, even if the target's agent task
+      // failed to start (that failure is reported, and a retry
+      // with this routingId returns the duplicate instead of
+      // re-sending).
+      return finalize(route.id, sent.messageId, false, sent.error);
+    },
+  }),
+
+  recordLoomRoute: defineAction({
+    description:
+      "Receipt-only legacy path: appends a routing receipt to the source folder conversation (loomNodeId; omitted = the Omniloom), plus a copy of the routed message unless alreadyInLoom. Prefer routeLoomMessage, which validates scope before delivery, delivers exactly-once by routingId, and receipts in one operation. With a routingId that already delivered, this is a no-op duplicate. Out-of-scope targets are refused.",
+    request: z.object({
+      text: z.string().trim().min(1).max(20000),
+      targetNodeId: z.number().int(),
+      loomNodeId: z.number().int().nullable().default(null),
+      mode: z.enum(["suggested", "auto", "manual"]),
+      score: z.number().min(0).max(1000).default(0),
+      reason: z.string().trim().max(500).default(""),
+      alreadyInLoom: z.boolean().default(false),
+      routingId: z.string().trim().min(8).max(128).optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      loomChatId: z.number(),
+      delegated: z.boolean(),
+      duplicate: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      requireAgentAuthority(ctx);
+      const db = ctx.db<typeof schema>();
+      const { loom, target, delegated } = await validateLoomTarget(
+        ctx,
+        args.loomNodeId,
+        args.targetNodeId,
+      );
+      if (args.routingId) {
+        const [route] = await db
+          .select()
+          .from(schema.loomRoutes)
+          .where(eq(schema.loomRoutes.routingId, args.routingId))
+          .limit(1);
+        if (route && route.receiptMessageId !== null) {
+          return { ok: true, loomChatId: loom.id, delegated, duplicate: true };
+        }
+      }
+      const receiptId = await writeLoomReceipt(ctx, {
+        loom,
+        target,
+        delegated,
+        mode: args.mode,
+        score: args.score,
+        reason: args.reason,
+        text: args.text,
+        alreadyInLoom: args.alreadyInLoom,
+        routingId: args.routingId,
+      });
+      if (args.routingId) {
+        await db
+          .update(schema.loomRoutes)
+          .set({ receiptMessageId: receiptId, updatedAt: new Date() })
+          .where(eq(schema.loomRoutes.routingId, args.routingId));
+      }
       ctx.invalidateQueries();
-      return { ok: true, loomChatId: loom.id, delegated };
+      return { ok: true, loomChatId: loom.id, delegated, duplicate: false };
     },
   }),
 

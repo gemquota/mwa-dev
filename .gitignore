@@ -1,11 +1,25 @@
-app.db
-app.db-*
-blobs/
+# Dependencies and build output
 node_modules/
-audits/
-.harness/
-.space-build*/
+.bun-cache/
 client/dist/
 server/dist/
+.space-build/
+.space-build-cloudflare/
+.space-build-cvm/
+
+# Local data — never commit Dayne's hub database or blobs
+app.db
+app.db-shm
+app.db-wal
+blobs/
+
+# Harness/audit artefacts
+.harness/
+audits/
+.xmds-icon
+
+# The lockfile IS committed: a clean checkout must resolve the
+# exact dependency tree. Do not add bun.lock here.
+!bun.lock
 *.muse-github-snapshot-sync.json
 *.muse-github-snapshot-sync.json.tmp-*

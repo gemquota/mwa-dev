@@ -341,6 +341,45 @@ export const cloths = sqliteTable("cloths", {
     .$defaultFn(() => new Date()),
 });
 
+// Loom routing ledger (2026-12-31, ChatGPT review fix): one row
+// per route, claimed by stable routing_id BEFORE delivery so
+// scope is enforced server-side at delivery time (not just at
+// receipt) and a retry with the same routing_id can never
+// deliver twice. status: claimed -> delivered (target message
+// stored, receipt written) or failed (nothing stored; the same
+// routing_id may retry). target_message_id / receipt_message_id
+// pin the exact rows the route produced.
+export const LOOM_ROUTE_STATUSES = ["claimed", "delivered", "failed"] as const;
+export type LoomRouteStatus = (typeof LOOM_ROUTE_STATUSES)[number];
+
+export const loomRoutes = sqliteTable(
+  "loom_routes",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    routingId: text("routing_id").notNull(),
+    loomNodeId: integer("loom_node_id").notNull(),
+    targetNodeId: integer("target_node_id").notNull(),
+    mode: text("mode", { enum: ["suggested", "auto", "manual"] })
+      .notNull()
+      .default("auto"),
+    score: real("score").notNull().default(0),
+    reason: text("reason").notNull().default(""),
+    text: text("text").notNull().default(""),
+    status: text("status", { enum: LOOM_ROUTE_STATUSES })
+      .notNull()
+      .default("claimed"),
+    targetMessageId: integer("target_message_id"),
+    receiptMessageId: integer("receipt_message_id"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (t) => [uniqueIndex("loom_routes_routing_id_idx").on(t.routingId)],
+);
+
 export const meta = sqliteTable("meta", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),

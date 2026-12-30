@@ -1511,7 +1511,18 @@ function FloatingNewPill() {
         pressRef.current = null;
       }}
       onPointerCancel={() => {
-        if (pressRef.current) window.clearTimeout(pressRef.current.timer);
+        // Cancel aborts the move: pill returns to where the
+        // press started and nothing is persisted.
+        const press = pressRef.current;
+        if (press) {
+          window.clearTimeout(press.timer);
+          if (press.active) {
+            suppressClickRef.current = true;
+            setPos(
+              clamp(press.originX, press.originY, press.width, press.height),
+            );
+          }
+        }
         pressRef.current = null;
         setDragging(false);
       }}

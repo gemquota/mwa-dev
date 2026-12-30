@@ -382,13 +382,14 @@ export function startTargetDrag(opts: {
   const finish = (e: PointerEvent, commit: boolean) => {
     if (e.pointerId !== opts.pointerId) return;
     const wasActive = active;
-    // A browser scroll-takeover (pointercancel) mid-drag commits
-    // at the last tracked place instead of interrupting the drag
-    // and snapping the item back — same rule as TileGrid.
-    const x = commit ? e.clientX : lastX;
-    const y = commit ? e.clientY : lastY;
+    // pointercancel (browser scroll-takeover, palm rejection,
+    // OS gesture) ABORTS the drag: nothing drops, files or
+    // nests at the last tracked place. Only a real pointerup
+    // commits. onEnd(false) lets callers clear previews.
+    const x = e.clientX;
+    const y = e.clientY;
     const target =
-      wasActive && !opts.onDragDrop ? targetAt(x, y) : null;
+      commit && wasActive && !opts.onDragDrop ? targetAt(x, y) : null;
     cleanup();
     if (wasActive) {
       // Swallow the click this drag would otherwise fire on release.
@@ -403,7 +404,7 @@ export function startTargetDrag(opts: {
       );
     }
     let dropped = false;
-    if (wasActive && opts.onDragDrop) dropped = opts.onDragDrop(x, y);
+    if (commit && wasActive && opts.onDragDrop) dropped = opts.onDragDrop(x, y);
     else if (target) {
       opts.onDrop(target);
       dropped = true;
@@ -1254,9 +1255,13 @@ export function TileGrid<T extends TileItem>({
           // it was.
           setOrder(initialOrderRef.current);
           ext.onDrop(draggedItem, dropEl);
+        } else if (!commit) {
+          // Cancelled (pointercancel): restore the starting
+          // order — the preview rearrangement never commits.
+          setOrder(initialOrderRef.current);
         } else {
           const ids = orderRef.current;
-          if (commit && ids && ids.join(",") !== initialOrderRef.current.join(",")) {
+          if (ids && ids.join(",") !== initialOrderRef.current.join(",")) {
             commitOrder(ids);
           }
         }
@@ -1413,9 +1418,9 @@ export function TileGrid<T extends TileItem>({
     const onCancel = (e: PointerEvent) => {
       const press = pressRef.current;
       if (!press || e.pointerId !== press.pointerId) return;
-      // Commit what the user had already dragged to; reverting on a
-      // browser scroll-takeover felt like the gesture "didn't work".
-      endPress(true);
+      // pointercancel aborts: drag/resize previews revert,
+      // nothing commits. Only pointerup commits.
+      endPress(false);
     };
     window.addEventListener("pointermove", onMove, { passive: false });
     window.addEventListener("pointerup", onUp);
@@ -1789,6 +1794,7 @@ export function TileButtons({
   compact = false,
   tiny = false,
   px,
+  spread = false,
 }: {
   node: Node;
   compact?: boolean;
@@ -1797,6 +1803,10 @@ export function TileButtons({
    *  persistent buttons down to fit small cells instead of
    *  hiding one). */
   px?: number;
+  /** Quarter cell: spread the buttons across the full cell
+   *  width so each keeps a tappable hit target without
+   *  overlapping the title/icon above. */
+  spread?: boolean;
 }) {
   const hub = useHub();
   const btn = `flex items-center justify-center rounded-full ${
@@ -1806,7 +1816,11 @@ export function TileButtons({
     ? { minHeight: 0, minWidth: 0, width: px, height: px }
     : undefined;
   return (
-    <span className="flex shrink-0 items-center gap-1">
+    <span
+      className={`flex shrink-0 items-center ${
+        spread ? "w-full justify-between gap-0.5" : "gap-1"
+      }`}
+    >
       {!tiny && (
       <button
         type="button"
@@ -2149,7 +2163,12 @@ export function NodeTile({
     // the open button, so long-pressing them drags the thread
     // like anywhere else; tapping them still clicks.
     const shortRow = h < 1 && w >= 1;
-    const btnPx = tiny ? 20 : shortRow ? 24 : 28;
+    // Quarter cell (~60px on a phone): the persistent buttons
+    // get MORE room, not less — 28px hit targets spread across
+    // the cell bottom, icon and one-line title shrunk above
+    // them, nothing overlapping (ChatGPT review, 2026-12-31).
+    const quarter = w < 1 && h < 1;
+    const btnPx = quarter ? 28 : tiny ? 20 : shortRow ? 24 : 28;
     const threadTitle = (
       <span
         title="Long-press anywhere on the thread to move or resize"
@@ -2168,10 +2187,12 @@ export function NodeTile({
         className={
           shortRow
             ? "absolute right-1 top-1/2 z-10 -translate-y-1/2"
-            : "absolute bottom-1 left-1/2 z-10 -translate-x-1/2"
+            : quarter
+              ? "absolute bottom-0.5 left-0.5 right-0.5 z-10"
+              : "absolute bottom-1 left-1/2 z-10 -translate-x-1/2"
         }
       >
-        <TileButtons node={node} px={btnPx} />
+        <TileButtons node={node} px={btnPx} spread={quarter} />
       </span>
     );
     const threadStatusDot = statusDot && (
@@ -2206,14 +2227,14 @@ export function NodeTile({
               className="absolute inset-0 h-full w-full object-cover object-center"
             />
             <span className="absolute left-1.5 top-1.5">
-              <IconBadge node={node} size={big ? 32 : tiny ? 20 : 24} />
+              <IconBadge node={node} size={big ? 32 : quarter ? 16 : tiny ? 20 : 24} />
             </span>
             <span
               title="Long-press anywhere on the thread to move or resize"
               className={`font-display absolute left-1/2 flex max-w-[calc(100%-0.75rem)] -translate-x-1/2 items-center gap-1 truncate rounded-full bg-black/45 px-2 py-0.5 font-semibold leading-tight text-white backdrop-blur ${
                 shortRow ? "bottom-1.5" : ""
               } ${big ? "text-[14px]" : tiny ? "text-[10px]" : "text-[12px]"}`}
-              style={shortRow ? undefined : { bottom: btnPx + 8 }}
+              style={shortRow ? undefined : { bottom: btnPx + (quarter ? 4 : 8) }}
             >
               {pinMark}
               <span className="truncate">{nodeDisplayTitle(node)}</span>
@@ -2226,12 +2247,16 @@ export function NodeTile({
             className={`absolute inset-0 flex items-center justify-center overflow-hidden rounded-[10px] ${
               shortRow
                 ? "flex-row gap-2 px-1.5 py-1 pr-[60px]"
-                : `flex-col px-1.5 pt-1 ${tiny ? "gap-0.5" : "gap-1"}`
+                : quarter
+                  ? "flex-col justify-start gap-0 px-0.5 pt-0.5"
+                  : `flex-col px-1.5 pt-1 ${tiny ? "gap-0.5" : "gap-1"}`
             }`}
             onClick={open}
             style={{
               background: `linear-gradient(150deg, ${KIND_META[node.kind].color}26, transparent 65%)`,
-              ...(shortRow ? null : { paddingBottom: btnPx + 6 }),
+              ...(shortRow
+                ? null
+                : { paddingBottom: btnPx + (quarter ? 4 : 6) }),
             }}
           >
             <IconBadge
@@ -2243,9 +2268,11 @@ export function NodeTile({
                     ? 52
                     : w >= 2 || h >= 2
                       ? 44
-                      : tiny
-                        ? 18
-                        : 36
+                      : quarter
+                        ? 16
+                        : tiny
+                          ? 18
+                          : 36
               }
             />
             <span className={shortRow ? "min-w-0 flex-1" : "max-w-full"}>
