@@ -3,7 +3,7 @@
 // The docs/ build of this client is published to GitHub Pages
 // (gemquota.github.io/mwa-dev), where there is no Space server.
 // The Pages client now talks to the public demo server on Vercel
-// (api/actions.js); this read-only shim is the graceful fallback
+// (api/actions.mjs); this read-only shim is the graceful fallback
 // when that server is unreachable, and renders directly for
 // file: / ?standalone=1. Same cloth / tapestry / loom ideas with
 // clearly-labelled sample content, no network calls, nothing read

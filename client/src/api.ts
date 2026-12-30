@@ -11,7 +11,7 @@ import { createActionClient } from "@hatch/space-sdk/client";
 
 // Public deployments (2026-12-31): the GitHub Pages build
 // (gemquota.github.io/mwa-dev) has no Space server, so it talks to
-// the public demo server on Vercel (api/actions.js in this repo —
+// the public demo server on Vercel (api/actions.mjs in this repo —
 // seeded sample data, in-memory, no private data). The Vercel
 // deployment itself serves the same client from docs/ and answers
 // ./actions via rewrite, so the default endpoint works there. The

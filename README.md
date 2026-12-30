@@ -72,7 +72,7 @@ the standalone check, so live behaviour is unchanged. Append
 
 Dayne asked for a real server behind the deployed hub. The live
 Space server (agent tasks, sync, connectors, private hub data)
-cannot and must not run publicly, so `api/actions.js` is a
+cannot and must not run publicly, so `api/actions.mjs` is a
 dependency-free Vercel serverless function speaking the same action
 protocol (`POST {action, args}` → `{data}` / `{error}`, GET =
 health) and serving a seeded demo hub from memory: sample threads,

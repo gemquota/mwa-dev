@@ -1,0 +1,20 @@
+# Vercel serves only docs/ (prebuilt client) + api/actions.mjs
+# (dependency-free demo server). Everything else — especially
+# package.json/bun.lock with host-local file: tarball paths, which
+# break Vercel's function dependency install — stays out of the
+# deployment. The GitHub repo still carries the full source.
+client
+server
+drizzle
+scripts
+package.json
+package.public.json
+bun.lock
+bun.lock.public
+bunfig.toml
+tsconfig.base.json
+space.json
+DATA-PLAN.md
+README.md
+AGENTS.md
+.gitignore
