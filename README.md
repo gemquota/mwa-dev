@@ -55,3 +55,33 @@ lockfiles are committed (see `.gitignore`); `node_modules`,
 `app.db` and build output are not. Without the host-provisioned
 SDK tarball the client/server cannot build — that is the one
 non-registry input, stated plainly rather than papered over.
+
+## GitHub Pages build
+
+Pages serves the static client from `docs/` (branch `main`, folder
+`/docs`) at https://gemquota.github.io/mwa-dev/. There is no Space
+server behind it, so on a `*.github.io` host the client renders a
+read-only standalone demo (`client/src/standalone.tsx`): sample
+threads/cloths/tapestries, a keyword-matching Loom routing demo,
+sample spaces and work — clearly labelled, no live data, no writes.
+The real app is the mwa-dev Space in Muse, whose host never matches
+the standalone check, so live behaviour is unchanged. Append
+`?standalone=1` to any build URL to preview the shim.
+
+## Public demo server (Vercel)
+
+Dayne asked for a real server behind the deployed hub. The live
+Space server (agent tasks, sync, connectors, private hub data)
+cannot and must not run publicly, so `api/actions.js` is a
+dependency-free Vercel serverless function speaking the same action
+protocol (`POST {action, args}` → `{data}` / `{error}`, GET =
+health) and serving a seeded demo hub from memory: sample threads,
+cloths/tapestries, spaces and work; core mutations work in-memory
+and reset when the function recycles; agent/sync/connector actions
+refuse honestly. No app.db, private data or secrets are published.
+`vercel.json` serves the prebuilt `docs/` client and rewrites
+`/actions` to the function. The GitHub Pages client points at
+https://mwa-dev.vercel.app/actions (CORS: Pages + Vercel origins);
+if that server is unreachable, Pages falls back to the read-only
+shim in `client/src/standalone.tsx`. A "Demo server · sample data"
+chip marks every public-host render. The live Space is unchanged.

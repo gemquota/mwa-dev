@@ -1,0 +1,1 @@
+{"$schema":"https://openapi.vercel.sh/vercel.json","buildCommand":"echo 'no build: docs/ is the prebuilt client, api/actions.js is the demo server'","framework":null,"installCommand":"echo 'no install: static docs/ client + dependency-free api/actions.js'","outputDirectory":"docs","rewrites":[{"destination":"/api/actions","source":"/actions"}]}

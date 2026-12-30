@@ -28,7 +28,8 @@ import {
 import { SafeAreaTopScrim, fileToBase64 } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
-import { api } from "./api";
+import { api, isDemoServerHost, isPagesHost } from "./api";
+import { StandaloneHub, isStandaloneHost } from "./standalone";
 import { ChatSection, isChannelChat, isMainChat, peerOf } from "./chat";
 import { RecipientPicker, funnyClothName, requestClothSettings } from "./threading";
 import { MainDrawer, drawerActiveSection } from "./drawer";
@@ -243,6 +244,31 @@ const STATUS_OPTIONS: Partial<Record<Kind, string[]>> = {
 const STATE_MIN_REFETCH_MS = 10000;
 
 export function App() {
+  // file: / ?standalone=1 renders the read-only shim. GitHub Pages
+  // and Vercel hosts load the real hub UI against the public demo
+  // server (api.ts), with a demo-data chip so sample content is
+  // never mistaken for the live hub. The live Space host matches
+  // neither check, so live behaviour is unchanged.
+  if (isStandaloneHost()) return <StandaloneHub />;
+  if (isDemoServerHost()) {
+    return (
+      <>
+        <LiveApp />
+        <a
+          href="https://github.com/gemquota/mwa-dev"
+          target="_blank"
+          rel="noreferrer"
+          className="fixed bottom-safe-offset-3 left-3 z-50 rounded-full border border-[var(--accent)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--accent)] shadow-lg"
+        >
+          Demo server · sample data, resets · real hub is the Space
+        </a>
+      </>
+    );
+  }
+  return <LiveApp />;
+}
+
+function LiveApp() {
   const queryClient = useQueryClient();
   // Background sync writes land one thread at a time, seconds apart,
   // and every write invalidates every query server-side. Refetching
@@ -801,6 +827,9 @@ export function App() {
     );
   }
   if (!state || !hub) {
+    // Pages with the demo server unreachable: graceful read-only
+    // shim instead of a dead error + Retry.
+    if (isPagesHost()) return <StandaloneHub />;
     return (
       <div className="min-h-screen bg-[var(--bg)] px-4 py-16 text-center">
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
