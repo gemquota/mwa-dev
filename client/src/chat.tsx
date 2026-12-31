@@ -4418,6 +4418,12 @@ function MessageBubble({
   const syncState = typeof payload.syncState === "string" ? payload.syncState : "";
   const syncNote = typeof payload.syncNote === "string" ? payload.syncNote : "";
   const agentTask = payload.delivery === "gang-queue";
+  // Hosted hub: Gang wired in via durable queue + poller. The
+  // server overlays live agentStatus onto the payload on read.
+  const hostedAgent =
+    payload.delivery === "hosted-agent" || payload.hostedAgent === true;
+  const agentStatus =
+    typeof payload.agentStatus === "string" ? payload.agentStatus : "";
   const gangWorkId =
     typeof payload.gangWorkId === "number" ? payload.gangWorkId : null;
   const dispatchedAt =
@@ -4438,7 +4444,11 @@ function MessageBubble({
         ? "sent to Nyx ✓"
         : "delivered ✓"
       : syncState === "queued"
-      ? agentTask && gangWorkId
+      ? hostedAgent
+        ? agentStatus === "claimed"
+          ? "Gang is working on it"
+          : "queued for Gang — he polls about every minute"
+        : agentTask && gangWorkId
         ? `queued for Gang · work item #${gangWorkId}${syncNote ? ` · ${syncNote}` : ""}`
         : dispatchedAt
         ? dispatchStale
@@ -4446,7 +4456,7 @@ function MessageBubble({
           : "sent to Gang via agent task — awaiting completion"
         : "queued — not sent yet"
       : syncState === "sent"
-        ? agentTask
+        ? agentTask || hostedAgent
           ? "handled by Gang ✓"
           : "delivered ✓"
         : syncState === "failed"
@@ -4467,8 +4477,12 @@ function MessageBubble({
       >
         {m.state === "pending" ? (
           <p className="text-sm text-[var(--dim)]">
-            <span className="pending-dot">●</span> Agent is working — reply lands here
-            when it finishes. Progress shows in the work tracker above.
+            <span className="pending-dot">●</span>{" "}
+            {hostedAgent
+              ? agentStatus === "claimed"
+                ? "Gang is working — reply lands here when he finishes."
+                : "Queued for Gang — he polls the hosted hub about every minute and replies here."
+              : "Agent is working — reply lands here when it finishes. Progress shows in the work tracker above."}
           </p>
         ) : (
           <Markdown text={displayBody} />

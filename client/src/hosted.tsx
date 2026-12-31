@@ -41,6 +41,7 @@ type GateState =
 
 export function HostedGate({ children }: { children: ReactNode }) {
   const [state, setState] = useState<GateState>({ phase: "checking" });
+  const [agentWired, setAgentWired] = useState(false);
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -62,9 +63,16 @@ export function HostedGate({ children }: { children: ReactNode }) {
           body: JSON.stringify({ action: "__auth_status", args: {} }),
         });
         const body = (await res.json().catch(() => null)) as
-          | { data?: { setupRequired?: boolean; authenticated?: boolean } }
+          | {
+              data?: {
+                setupRequired?: boolean;
+                authenticated?: boolean;
+                agentConfigured?: boolean;
+              };
+            }
           | null;
         if (cancelled) return;
+        setAgentWired(body?.data?.agentConfigured === true);
         if (!res.ok || !body?.data) {
           setState({
             phase: "unreachable",
@@ -141,7 +149,9 @@ export function HostedGate({ children }: { children: ReactNode }) {
         {children}
         <div className="fixed bottom-safe-offset-3 left-3 z-50 flex items-center gap-2">
           <span className="rounded-full border border-[var(--teal)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--teal)] shadow-lg">
-            Hosted · your real hub, private
+            {agentWired
+              ? "Hosted · Gang wired in 🎱"
+              : "Hosted · your real hub, private"}
           </span>
           <button
             type="button"
@@ -165,9 +175,10 @@ export function HostedGate({ children }: { children: ReactNode }) {
           mwa-dev hosted
         </h1>
         <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-          Your real hub, hosted privately. Threads, cloths, spaces and
-          work are here; the Muse agent itself still lives in the
-          Space, so messages save here and Gang answers there.
+          Your real hub, hosted privately — and Gang is wired in.
+          Send in any thread or loom folder and the message queues
+          durably; he polls about every minute and replies in-thread.
+          Sync and connectors still live in the Space.
         </p>
 
         {state.phase === "checking" && (

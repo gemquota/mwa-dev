@@ -23,3 +23,6 @@ audits/
 !bun.lock
 *.muse-github-snapshot-sync.json
 *.muse-github-snapshot-sync.json.tmp-*
+
+# Hosted-server secret copies never live in source
+.hosted-secrets.json

@@ -11,11 +11,19 @@
 // dashboard, then chooses his password; the code is useless after
 // setup). Data arrives only through the import action, which
 // requires the MWA_IMPORT_TOKEN header — private data is never
-// committed to git. Agent/sync/connector actions refuse honestly:
-// no Muse agent runs on this host, so messages are saved, not
-// answered. Everything else (threads, cloths, spaces, work,
-// layout) reads and writes the real imported hub and persists
-// across function recycles and redeploys.
+// committed to git. Gang is wired in through a durable agent-task
+// queue (mwa/agent-tasks.json in the same private Blob store):
+// sending a message in a hosted thread (or loom folder) saves the
+// message, drops a pending placeholder, and queues a task with a
+// bounded thread-context snapshot. Gang's poller (a hook in his
+// Muse workspace, ~60s cadence) claims tasks over token-gated
+// __agent_* actions (MWA_AGENT_TOKEN env var, never in git or the
+// client, not usable as a user login) and posts the reply / loom
+// route back into the thread — exactly-once by claim id and
+// routing id. Sync/connector actions still refuse honestly: those
+// stay in the Space. Everything else (threads, cloths, spaces,
+// work, layout) reads and writes the real imported hub and
+// persists across function recycles and redeploys.
 //
 // Served at /api/actions (and /actions via vercel.json rewrite).
 // The GitHub Pages client points here cross-origin with a bearer
@@ -24,12 +32,13 @@
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 
 const HOSTED_NOTE =
-  "Hosted hub: your real imported data, private behind your password. No Muse agent runs on this host — agent replies, sync and connectors stay in the mwa-dev Space.";
+  "Hosted hub: your real imported data, private behind your password. Gang is wired in — messages queue durably and he replies in-thread via his poller (about a minute). Sync and connectors stay in the mwa-dev Space.";
 
 const BLOB_API = "https://blob.vercel-storage.com";
 const HUB_PATH = "mwa/hub.json";
 const MESSAGES_PATH = "mwa/messages.json";
 const AUTH_PATH = "mwa/auth.json";
+const AGENT_TASKS_PATH = "mwa/agent-tasks.json";
 
 function now() {
   return new Date().toISOString();
@@ -190,6 +199,400 @@ function makeNode(hub, kind, title, body, meta, extra = {}) {
   };
 }
 
+// ---- Gang agent bridge -------------------------------------------------
+//
+// Durable task queue in its own Blob document so a queued message
+// survives function recycles and redeploys. A task is created when
+// Dayne sends in a hosted thread (kind "reply") or loom folder
+// (kind "loom-route"), claimed by Gang's poller with an idempotent
+// claim id, and completed by posting the reply / route back through
+// the __agent_* actions. Status: queued -> claimed -> done|failed;
+// a claimed task whose claim is older than CLAIM_STALE_MS may be
+// reclaimed (the previous worker died), attempts counting up.
+
+const CLAIM_STALE_MS = 15 * 60 * 1000;
+const AGENT_TASK_RETENTION_MS = 30 * 24 * 3600 * 1000;
+
+function agentConfigured() {
+  return (process.env.MWA_AGENT_TOKEN ?? "").length >= 32;
+}
+
+function validAgentToken(req) {
+  const expected = process.env.MWA_AGENT_TOKEN ?? "";
+  if (expected.length < 32) return false;
+  return safeEqual(req.headers["x-agent-token"] ?? "", expected);
+}
+
+function trunc(text, max) {
+  const s = String(text ?? "");
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+function appendMsg(hub, all, nodeId, role, body, state = "done", payload = {}) {
+  const list = all[nodeId] ?? (all[nodeId] = []);
+  const msg = {
+    id: nextId(hub, "message"),
+    role,
+    body,
+    kind: "text",
+    payload: JSON.stringify(payload),
+    imported: false,
+    state,
+    createdAt: now(),
+  };
+  list.push(msg);
+  return msg;
+}
+
+function loomTier(node) {
+  if (!node || node.kind !== "chat") return null;
+  const m = metaOf(node);
+  if (m.loom !== true) return null;
+  return m.loomTier === "loom" || m.loomTier === "superloom"
+    ? m.loomTier
+    : "omniloom";
+}
+
+function isCommunicae(node) {
+  const m = metaOf(node);
+  return (
+    m.agentCommunicae === true ||
+    node.externalKey === "peer:nyx" ||
+    node.externalKey === "peer:nyx-gem-quota" ||
+    /nyx/i.test(String(m.peer ?? ""))
+  );
+}
+
+function isCourt(node) {
+  return /court/i.test(node.title ?? "") || /court/i.test(node.externalKey ?? "");
+}
+
+function descendantCloths(hub, rootId) {
+  const ids = new Set([rootId]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const c of hub.cloths ?? []) {
+      if (c.parentId != null && ids.has(c.parentId) && !ids.has(c.id)) {
+        ids.add(c.id);
+        grew = true;
+      }
+    }
+  }
+  return ids;
+}
+
+function clothPath(hub, clothId) {
+  const names = [];
+  let cur = (hub.cloths ?? []).find((c) => c.id === clothId);
+  let guard = 0;
+  while (cur && guard++ < 12) {
+    names.unshift(cur.name);
+    cur = (hub.cloths ?? []).find((c) => c.id === cur.parentId);
+  }
+  return names;
+}
+
+/** Bounded snapshot Gang replies from: thread identity + the last
+ *  20 messages (each truncated), never the whole history. */
+function buildContext(hub, all, node) {
+  const m = metaOf(node);
+  const recent = (all[node.id] ?? [])
+    .filter((x) => x.state !== "pending")
+    .slice(-20)
+    .map((x) => ({
+      id: x.id,
+      role: x.role,
+      body: trunc(x.body, 2000),
+      imported: Boolean(x.imported),
+      createdAt: x.createdAt,
+    }));
+  return {
+    thread: {
+      id: node.id,
+      title: node.title,
+      body: trunc(node.body, 1000),
+      status: node.status ?? "",
+      clothId: typeof m.clothId === "number" ? m.clothId : null,
+      clothPath:
+        typeof m.clothId === "number" ? clothPath(hub, m.clothId) : [],
+      loomTier: loomTier(node),
+      loomClothId:
+        typeof m.loomClothId === "number" ? m.loomClothId : null,
+      peer: typeof m.peer === "string" ? m.peer : "",
+      linked: String(node.externalKey ?? "").startsWith("muse-chat:"),
+    },
+    recentMessages: recent,
+  };
+}
+
+/** In-scope routing candidates for a loom folder, mirroring the
+ *  client's loomScopeTargets: direct threads plus downward delegate
+ *  folders; Court, Gang↔Nyx, archived and other looms excluded. */
+function loomCandidates(hub, loom) {
+  const tier = loomTier(loom) ?? "omniloom";
+  const scopeClothId = metaOf(loom).loomClothId;
+  if (tier !== "omniloom" && typeof scopeClothId !== "number") {
+    return { threads: [], delegates: [], orphaned: true };
+  }
+  const scope =
+    tier === "omniloom" ? null : descendantCloths(hub, scopeClothId);
+  const clothName = new Map((hub.cloths ?? []).map((c) => [c.id, c.name]));
+  const threads = [];
+  const delegates = [];
+  for (const n of hub.nodes ?? []) {
+    if (n.kind !== "chat" || n.archived || n.id === loom.id) continue;
+    const t = loomTier(n);
+    if (t !== null) {
+      if (t === "omniloom") continue;
+      const cid = metaOf(n).loomClothId;
+      if (scope === null || (cid !== scopeClothId && scope.has(cid))) {
+        delegates.push({
+          id: n.id,
+          title: n.title,
+          loomTier: t,
+          cloth: clothName.get(cid) ?? "",
+          via: "delegate",
+        });
+      }
+      continue;
+    }
+    if (isCommunicae(n) || isCourt(n)) continue;
+    const cid = metaOf(n).clothId;
+    if (scope !== null && !scope.has(cid)) continue;
+    threads.push({
+      id: n.id,
+      title: n.title,
+      cloth: clothName.get(cid) ?? "",
+      clothPath: typeof cid === "number" ? clothPath(hub, cid) : [],
+      notes: trunc(n.body, 200),
+      via: "direct",
+    });
+  }
+  return {
+    threads: threads.slice(0, 200),
+    delegates: delegates.slice(0, 50),
+    orphaned: false,
+    truncated: threads.length > 200,
+  };
+}
+
+function pruneTasks(doc) {
+  const cutoff = Date.now() - AGENT_TASK_RETENTION_MS;
+  doc.tasks = (doc.tasks ?? []).filter(
+    (t) =>
+      t.status === "queued" ||
+      t.status === "claimed" ||
+      Date.parse(t.completedAt ?? t.failedAt ?? t.createdAt) > cutoff,
+  );
+  if (doc.tasks.length > 500) {
+    const open = doc.tasks.filter(
+      (t) => t.status === "queued" || t.status === "claimed",
+    );
+    const closed = doc.tasks
+      .filter((t) => t.status !== "queued" && t.status !== "claimed")
+      .slice(-Math.max(0, 500 - open.length));
+    doc.tasks = [...closed, ...open];
+  }
+}
+
+/** Queue a Gang task for a just-saved user message and drop the
+ *  pending placeholder the UI shows as queued/working. Mutates
+ *  hub seq, messages and the tasks doc; caller persists all three
+ *  (tasks first, so a crash can never strand a placeholder with
+ *  no task behind it). */
+function createAgentTask(hub, all, tasksDoc, node, userMsg) {
+  const kind = loomTier(node) ? "loom-route" : "reply";
+  const taskId = `agt_${randomBytes(9).toString("base64url")}`;
+  const placeholder = appendMsg(hub, all, node.id, "assistant", "", "pending", {
+    hostedAgent: true,
+    agentTaskId: taskId,
+    agentStatus: "queued",
+  });
+  const context = buildContext(hub, all, node);
+  if (kind === "loom-route") context.loom = loomCandidates(hub, node);
+  const task = {
+    id: taskId,
+    idempotencyKey: `hosted-msg-${userMsg.id}`,
+    kind,
+    nodeId: node.id,
+    threadTitle: node.title,
+    messageId: userMsg.id,
+    pendingMessageId: placeholder.id,
+    text: trunc(userMsg.body, 20000),
+    context,
+    status: "queued",
+    attempts: 0,
+    claimId: null,
+    claimedBy: "",
+    createdAt: now(),
+    claimedAt: null,
+    completedAt: null,
+    failedAt: null,
+    error: "",
+    replyMessageId: null,
+    routedToNodeId: null,
+    routingId: null,
+  };
+  tasksDoc.tasks = tasksDoc.tasks ?? [];
+  tasksDoc.tasks.push(task);
+  pruneTasks(tasksDoc);
+  // Stamp the user message so the UI can show its queue state.
+  try {
+    const p = JSON.parse(userMsg.payload || "{}");
+    userMsg.payload = JSON.stringify({
+      ...p,
+      syncState: "queued",
+      delivery: "hosted-agent",
+      agentTaskId: taskId,
+      agentStatus: "queued",
+    });
+  } catch {
+    // Payload was ours; a parse failure leaves the message as-is.
+  }
+  return task;
+}
+
+function findMessage(all, nodeId, messageId) {
+  return (all[nodeId] ?? []).find((m) => m.id === messageId) ?? null;
+}
+
+function fillPlaceholder(all, task, body, state = "done") {
+  const msg = findMessage(all, task.nodeId, task.pendingMessageId);
+  if (msg) {
+    msg.body = body;
+    msg.state = state;
+    try {
+      const p = JSON.parse(msg.payload || "{}");
+      msg.payload = JSON.stringify({
+        ...p,
+        agentStatus: state === "done" ? "done" : "failed",
+      });
+    } catch {
+      // keep payload
+    }
+    return msg;
+  }
+  return null;
+}
+
+/** The one loom delivery path on the hosted hub: scope validated
+ *  before delivery, exactly-once by routingId (reuse for a
+ *  different loom/target/text is refused), receipt in the source
+ *  folder, and a Gang task queued in the target so he picks the
+ *  routed message up there. Mutates hub/messages/tasks; caller
+ *  persists. */
+function routeLoomInternal(hub, all, tasksDoc, args) {
+  const { routingId, text, loomNodeId, targetNodeId } = args;
+  hub.routedIds = hub.routedIds ?? [];
+  hub.routedRecords = hub.routedRecords ?? {};
+  const prior = hub.routedRecords[routingId];
+  if (hub.routedIds.includes(routingId)) {
+    if (
+      prior &&
+      (prior.targetNodeId !== targetNodeId ||
+        prior.loomNodeId !== loomNodeId ||
+        prior.text !== text)
+    ) {
+      throw new Error(
+        "That routing id was already used for a different route — mint a fresh one.",
+      );
+    }
+    return { duplicate: true, target: null, delegated: false, taskId: prior?.taskId ?? null };
+  }
+  const loom = (hub.nodes ?? []).find((n) => n.id === loomNodeId);
+  const target = (hub.nodes ?? []).find((n) => n.id === targetNodeId);
+  if (!loom || !loomTier(loom)) {
+    throw new Error("Route source is not a loom folder on the hosted hub.");
+  }
+  if (
+    !target ||
+    target.kind !== "chat" ||
+    target.archived ||
+    target.id === loom.id ||
+    isCommunicae(target) ||
+    isCourt(target)
+  ) {
+    throw new Error("That thread can't be woven into from this folder.");
+  }
+  const tier = loomTier(loom);
+  const scopeClothId = metaOf(loom).loomClothId;
+  const targetTier = loomTier(target);
+  const delegated = targetTier !== null;
+  if (tier !== "omniloom") {
+    if (typeof scopeClothId !== "number") {
+      throw new Error(
+        "This folder was unpicked, so it has no scope to route within.",
+      );
+    }
+    const scope = descendantCloths(hub, scopeClothId);
+    if (delegated) {
+      const cid = metaOf(target).loomClothId;
+      if (targetTier === "omniloom" || cid === scopeClothId || !scope.has(cid)) {
+        throw new Error(
+          "Delegation goes downward: this folder can only hand off to a loom nested inside its own cloth/tapestry.",
+        );
+      }
+    } else if (!scope.has(metaOf(target).clothId)) {
+      throw new Error("Route target is outside this folder's scope.");
+    }
+  } else if (delegated && targetTier === "omniloom") {
+    throw new Error("The Omniloom delegates to looms, not to itself.");
+  }
+
+  hub.routedIds.push(routingId);
+  const delivered = appendMsg(hub, all, target.id, "user", text, "done", {
+    routedFromLoom: loom.id,
+    routingId,
+    routeMode: args.mode ?? "auto",
+    routeReason: trunc(args.reason ?? "", 300),
+  });
+  target.updatedAt = now();
+  const task = createAgentTask(hub, all, tasksDoc, target, delivered);
+  const receipt =
+    `Routed → ${target.title}` +
+    (delegated ? " (delegated — that folder picks the thread)" : "") +
+    (args.reason ? ` — ${trunc(args.reason, 200)}` : "") +
+    ` (exactly-once receipt ${routingId}). Gang picks it up in “${target.title}”.`;
+  if (args.receiptIntoMessageId) {
+    const holder = findMessage(all, loom.id, args.receiptIntoMessageId);
+    if (holder) {
+      holder.body = receipt;
+      holder.state = "done";
+    } else {
+      appendMsg(hub, all, loom.id, "assistant", receipt);
+    }
+  } else {
+    appendMsg(hub, all, loom.id, "assistant", receipt);
+  }
+  hub.routedRecords[routingId] = {
+    loomNodeId,
+    targetNodeId,
+    text,
+    taskId: task.id,
+    routedAt: now(),
+  };
+  return { duplicate: false, target, delegated, taskId: task.id, receipt };
+}
+
+function taskSummary(t) {
+  return {
+    id: t.id,
+    kind: t.kind,
+    status: t.status,
+    nodeId: t.nodeId,
+    threadTitle: t.threadTitle,
+    text: trunc(t.text, 280),
+    attempts: t.attempts,
+    createdAt: t.createdAt,
+    claimedAt: t.claimedAt,
+    completedAt: t.completedAt,
+    failedAt: t.failedAt,
+    error: t.error,
+    routedToNodeId: t.routedToNodeId,
+  };
+}
+
 function statePayload(hub) {
   return {
     folders: hub.folders ?? [],
@@ -223,7 +626,7 @@ function statePayload(hub) {
 
 const HOSTED_REFUSAL = (action) =>
   new Error(
-    `Hosted hub: "${action}" needs the Muse agent, sync or connectors in the Space and isn't available on this host. Your data here is real and edits persist.`,
+    `Hosted hub: "${action}" needs sync or connectors in the Space and isn't available on this host. Gang replies here via his queue; your data is real and edits persist.`,
   );
 
 // Actions that only make sense with the live agent/sync/connectors.
@@ -250,27 +653,37 @@ async function handle(action, args) {
   let dirtyHub = false;
   let messages = null;
   let dirtyMessages = false;
+  let tasksDoc = null;
+  let dirtyTasks = false;
   const loadMessages = async () => {
     if (!messages) messages = (await blobGet(MESSAGES_PATH)) ?? {};
     return messages;
   };
-  const appendMessage = async (nodeId, role, body, state = "done") => {
+  const loadTasks = async () => {
+    if (!tasksDoc) tasksDoc = (await blobGet(AGENT_TASKS_PATH)) ?? { tasks: [] };
+    tasksDoc.tasks = tasksDoc.tasks ?? [];
+    return tasksDoc;
+  };
+  const appendMessage = async (nodeId, role, body, state = "done", payload = {}) => {
     const all = await loadMessages();
-    const list = all[nodeId] ?? (all[nodeId] = []);
-    const msg = {
-      id: nextId(hub, "message"),
-      role,
-      body,
-      kind: "text",
-      payload: "{}",
-      imported: false,
-      state,
-      createdAt: now(),
-    };
-    list.push(msg);
+    const msg = appendMsg(hub, all, nodeId, role, body, state, payload);
     dirtyMessages = true;
     dirtyHub = true; // seq advanced
     return msg;
+  };
+  // Save a user message and queue Gang on it (reply, or loom-route
+  // when the thread is a folder). The pending placeholder + task
+  // are the honest queued state the UI renders.
+  const queueForGang = async (node, text) => {
+    const all = await loadMessages();
+    const doc = await loadTasks();
+    const userMsg = appendMsg(hub, all, node.id, "user", text);
+    const task = createAgentTask(hub, all, doc, node, userMsg);
+    node.updatedAt = now();
+    dirtyMessages = true;
+    dirtyTasks = true;
+    dirtyHub = true;
+    return { userMsg, task };
   };
 
   let result;
@@ -283,9 +696,44 @@ async function handle(action, args) {
       break;
     case "getThread": {
       const all = await loadMessages();
+      const doc = await loadTasks();
+      const byId = new Map(doc.tasks.map((t) => [t.id, t]));
+      // Overlay live agent-task status onto stored payloads so the
+      // UI's queued/working/handled labels can never go stale, and
+      // a placeholder whose task vanished reads failed, not stuck.
+      const threadMessages = (all[args.nodeId] ?? []).map((m) => {
+        let p;
+        try {
+          p = JSON.parse(m.payload || "{}");
+        } catch {
+          return m;
+        }
+        if (!p.agentTaskId) return m;
+        const task = byId.get(p.agentTaskId);
+        const status = task?.status ?? "missing";
+        const payload = { ...p, agentStatus: status };
+        if (p.delivery === "hosted-agent") {
+          payload.syncState =
+            status === "done"
+              ? "sent"
+              : status === "failed" || status === "missing"
+                ? "failed"
+                : "queued";
+          if (status === "failed" && task?.error) payload.syncNote = task.error;
+        }
+        const out = { ...m, payload: JSON.stringify(payload) };
+        if (m.state === "pending" && (status === "failed" || status === "missing")) {
+          out.state = "failed";
+          out.body =
+            status === "missing"
+              ? "Gang's queue lost this one — send it again."
+              : `Gang couldn't finish this one${task?.error ? `: ${task.error}` : ""}. Send it again or ask in the Space.`;
+        }
+        return out;
+      });
       result = {
         workItems: (hub.workItems ?? []).filter((w) => w.nodeId === args.nodeId),
-        messages: all[args.nodeId] ?? [],
+        messages: threadMessages,
       };
       break;
     }
@@ -383,59 +831,56 @@ async function handle(action, args) {
     case "sendMessage": {
       const node = (hub.nodes ?? []).find((n) => n.id === args.nodeId);
       if (!node) throw new Error("Thread not found on the hosted hub.");
-      await appendMessage(args.nodeId, "user", args.text);
-      node.updatedAt = now();
-      dirtyHub = true;
+      const text = String(args.text ?? "").trim();
+      if (!text) throw new Error("Message is empty.");
+      if (isCommunicae(node)) {
+        throw new Error(
+          "Gang ↔ Nyx is agent-only — it syncs in the Space, not from the hosted hub.",
+        );
+      }
+      const { task } = await queueForGang(node, text.slice(0, 20000));
       result = {
         ok: true,
-        error:
-          "Saved on your hosted hub — no agent runs here, so Gang replies in the Muse Space.",
+        pending: true,
+        error: null,
+        agentTaskId: task.id,
+        agentStatus: "queued",
+        agentKind: task.kind,
       };
       break;
     }
     case "routeLoomMessage": {
-      hub.routedIds = hub.routedIds ?? [];
-      if (hub.routedIds.includes(args.routingId)) {
-        result = ok({ duplicate: true });
-        break;
+      const all = await loadMessages();
+      const doc = await loadTasks();
+      const loomNodeId =
+        args.loomNodeId ??
+        (hub.nodes ?? []).find((n) => loomTier(n) === "omniloom")?.id;
+      if (loomNodeId == null) {
+        throw new Error("That router chat doesn't exist yet — open it first.");
       }
-      const loom = (hub.nodes ?? []).find((n) => n.id === args.loomNodeId);
-      const target = (hub.nodes ?? []).find(
-        (n) => n.id === args.targetNodeId && n.kind === "chat" && !n.archived,
-      );
-      if (!target) throw new Error("Route target is not a hosted thread.");
-      // Scope check before delivery, same rule as the Space: a cloth
-      // loom may only route inside its cloth subtree.
-      const loomMeta = loom ? metaOf(loom) : {};
-      if (loomMeta.loomClothId != null) {
-        const clothIds = new Set([loomMeta.loomClothId]);
-        let grew = true;
-        while (grew) {
-          grew = false;
-          for (const c of hub.cloths ?? []) {
-            if (c.parentId != null && clothIds.has(c.parentId) && !clothIds.has(c.id)) {
-              clothIds.add(c.id);
-              grew = true;
-            }
-          }
-        }
-        const targetCloth = metaOf(target).clothId;
-        const targetLoomCloth = metaOf(target).loomClothId;
-        if (!clothIds.has(targetCloth) && !clothIds.has(targetLoomCloth)) {
-          throw new Error("Route target is outside this loom's cloth scope.");
-        }
-      }
-      hub.routedIds.push(args.routingId);
-      await appendMessage(target.id, "user", args.text);
-      if (args.loomNodeId) {
-        await appendMessage(
-          args.loomNodeId,
-          "assistant",
-          `Routed → ${target.title} (exactly-once receipt ${args.routingId}). Saved on the hosted hub; agent replies happen in the Space.`,
-        );
-      }
+      const routed = routeLoomInternal(hub, all, doc, {
+        routingId: String(args.routingId ?? ""),
+        text: String(args.text ?? "").slice(0, 20000),
+        loomNodeId,
+        targetNodeId: args.targetNodeId,
+        mode: args.mode ?? "manual",
+        score: args.score ?? 0,
+        reason: args.reason ?? "",
+      });
+      dirtyMessages = true;
+      dirtyTasks = true;
       dirtyHub = true;
-      result = ok({ duplicate: false });
+      result = {
+        ok: true,
+        pending: !routed.duplicate,
+        error: null,
+        duplicate: routed.duplicate,
+        delegated: routed.delegated,
+        loomChatId: loomNodeId,
+        targetNodeId: args.targetNodeId,
+        routingId: String(args.routingId ?? ""),
+        agentTaskId: routed.taskId,
+      };
       break;
     }
     case "ensureLoomThread": {
@@ -479,9 +924,16 @@ async function handle(action, args) {
       const title = args.label || args.peer || "New thread";
       const created = makeNode(hub, "chat", title, "", { icon: "bot" });
       hub.nodes.push(created);
-      if (args.prompt) await appendMessage(created.id, "user", args.prompt);
+      let agentTaskId = null;
+      if (args.prompt) {
+        const { task } = await queueForGang(
+          created,
+          String(args.prompt).slice(0, 20000),
+        );
+        agentTaskId = task.id;
+      }
       dirtyHub = true;
-      result = ok({ id: created.id, chatId: created.id });
+      result = ok({ id: created.id, chatId: created.id, agentTaskId });
       break;
     }
     case "updateNode": {
@@ -837,12 +1289,236 @@ async function handle(action, args) {
       throw HOSTED_REFUSAL(action);
   }
 
+  // Tasks first: a queued task with a missing placeholder still
+  // gets its reply appended by the agent path, while a placeholder
+  // with no task would strand the UI in "working" forever.
+  if (dirtyTasks && tasksDoc) await blobPut(AGENT_TASKS_PATH, tasksDoc);
   if (dirtyMessages && messages) await blobPut(MESSAGES_PATH, messages);
   if (dirtyHub) {
     hub.updatedAt = now();
     await blobPut(HUB_PATH, hub);
   }
   return result;
+}
+
+// ---- Agent endpoints (Gang's poller only) ------------------------------
+//
+// Reached only with the MWA_AGENT_TOKEN header — a user session
+// does not open these, and the agent token is not a session, so it
+// cannot read the hub through the normal actions either. Claim is
+// idempotent by claimId; reply/route/complete on a done task are
+// duplicate no-ops, so a retried poller can never double-post.
+
+async function handleAgent(action, args) {
+  const hub = await blobGet(HUB_PATH);
+  if (!hub) throw new Error("Hosted hub has no imported data yet.");
+  const all = (await blobGet(MESSAGES_PATH)) ?? {};
+  const doc = (await blobGet(AGENT_TASKS_PATH)) ?? { tasks: [] };
+  doc.tasks = doc.tasks ?? [];
+  const counts = { queued: 0, claimed: 0, done: 0, failed: 0 };
+  for (const t of doc.tasks) if (counts[t.status] !== undefined) counts[t.status]++;
+
+  if (action === "__agent_health") {
+    return { ok: true, configured: true, counts, time: now() };
+  }
+  if (action === "__agent_list") {
+    const limit = Math.min(Math.max(Number(args.limit) || 50, 1), 200);
+    const rows = doc.tasks
+      .filter((t) => !args.status || t.status === args.status)
+      .slice(-limit)
+      .map(taskSummary);
+    return { ok: true, counts, tasks: rows };
+  }
+
+  const claimId = String(args.claimId ?? "");
+  const requireClaim = (task) => {
+    if (!task) throw new Error("Agent task not found.");
+    if (task.status === "done") return "done";
+    if (task.status === "failed") {
+      throw new Error(`Agent task already failed: ${task.error || "no reason recorded"}`);
+    }
+    if (task.status !== "claimed" || task.claimId !== claimId) {
+      throw new Error("Agent task is not claimed by this claim id — claim it first.");
+    }
+    return "claimed";
+  };
+  const persist = async () => {
+    pruneTasks(doc);
+    await blobPut(AGENT_TASKS_PATH, doc);
+    await blobPut(MESSAGES_PATH, all);
+    hub.updatedAt = now();
+    await blobPut(HUB_PATH, hub);
+  };
+
+  if (action === "__agent_claim") {
+    if (claimId.length < 8 || claimId.length > 128) {
+      throw new Error("claimId must be 8-128 characters (stable per attempt).");
+    }
+    let task = null;
+    if (args.taskId) {
+      task = doc.tasks.find((t) => t.id === args.taskId) ?? null;
+      if (!task) throw new Error("Agent task not found.");
+    } else {
+      task =
+        doc.tasks.find((t) => t.status === "queued") ??
+        doc.tasks.find(
+          (t) =>
+            t.status === "claimed" &&
+            Date.now() - Date.parse(t.claimedAt ?? 0) > CLAIM_STALE_MS,
+        ) ??
+        null;
+      if (!task) return { ok: true, task: null, counts };
+    }
+    if (task.status === "done" || task.status === "failed") {
+      return { ok: true, task: null, alreadyFinished: taskSummary(task), counts };
+    }
+    if (task.status === "claimed" && task.claimId === claimId) {
+      return { ok: true, task, duplicate: true, counts };
+    }
+    if (
+      task.status === "claimed" &&
+      Date.now() - Date.parse(task.claimedAt ?? 0) <= CLAIM_STALE_MS
+    ) {
+      throw new Error("Agent task is already claimed by another worker.");
+    }
+    task.status = "claimed";
+    task.claimId = claimId;
+    task.claimedBy = trunc(args.worker ?? "gang-poller", 80);
+    task.claimedAt = now();
+    task.attempts = (task.attempts ?? 0) + 1;
+    const placeholder = findMessage(all, task.nodeId, task.pendingMessageId);
+    if (placeholder) {
+      try {
+        const p = JSON.parse(placeholder.payload || "{}");
+        placeholder.payload = JSON.stringify({ ...p, agentStatus: "claimed" });
+      } catch {
+        // keep payload
+      }
+    }
+    await persist();
+    return { ok: true, task, duplicate: false, counts };
+  }
+
+  const task = doc.tasks.find((t) => t.id === args.taskId) ?? null;
+
+  if (action === "__agent_reply") {
+    const state = requireClaim(task);
+    if (state === "done") {
+      return { ok: true, duplicate: true, replyMessageId: task.replyMessageId };
+    }
+    const reply = String(args.reply ?? "").trim();
+    if (!reply) throw new Error("Reply is empty.");
+    const filled = fillPlaceholder(all, task, reply.slice(0, 60000));
+    const msg =
+      filled ??
+      appendMsg(hub, all, task.nodeId, "assistant", reply.slice(0, 60000), "done", {
+        hostedAgent: true,
+        agentTaskId: task.id,
+        agentStatus: "done",
+      });
+    task.status = "done";
+    task.completedAt = now();
+    task.replyMessageId = msg.id;
+    task.error = "";
+    const node = (hub.nodes ?? []).find((n) => n.id === task.nodeId);
+    if (node) node.updatedAt = now();
+    await persist();
+    return { ok: true, duplicate: false, replyMessageId: msg.id };
+  }
+
+  if (action === "__agent_route") {
+    const state = requireClaim(task);
+    if (state === "done") {
+      return {
+        ok: true,
+        duplicate: true,
+        routedToNodeId: task.routedToNodeId,
+        routingId: task.routingId,
+      };
+    }
+    if (task.kind !== "loom-route") {
+      throw new Error("Only loom-route tasks can route; reply in-thread instead.");
+    }
+    const routingId = `hosted-loom-${task.id}`;
+    const routed = routeLoomInternal(hub, all, doc, {
+      routingId,
+      text: task.text,
+      loomNodeId: task.nodeId,
+      targetNodeId: args.targetNodeId,
+      mode: "auto",
+      score: Number(args.score) || 0,
+      reason: String(args.reason ?? ""),
+      receiptIntoMessageId: task.pendingMessageId,
+    });
+    task.status = "done";
+    task.completedAt = now();
+    task.routedToNodeId = args.targetNodeId;
+    task.routingId = routingId;
+    task.error = "";
+    await persist();
+    return {
+      ok: true,
+      duplicate: routed.duplicate,
+      routedToNodeId: args.targetNodeId,
+      routingId,
+      targetTaskId: routed.taskId,
+      delegated: routed.delegated,
+    };
+  }
+
+  if (action === "__agent_complete") {
+    const state = requireClaim(task);
+    if (state === "done") return { ok: true, duplicate: true };
+    const note = String(args.note ?? "").trim();
+    if (note) {
+      fillPlaceholder(all, task, note.slice(0, 60000));
+    } else {
+      const list = all[task.nodeId] ?? [];
+      all[task.nodeId] = list.filter((m) => m.id !== task.pendingMessageId);
+    }
+    task.status = "done";
+    task.completedAt = now();
+    await persist();
+    return { ok: true, duplicate: false };
+  }
+
+  if (action === "__agent_fail") {
+    if (!task) throw new Error("Agent task not found.");
+    if (task.status === "done") return { ok: true, duplicate: true, status: "done" };
+    if (task.status === "failed") return { ok: true, duplicate: true, status: "failed" };
+    requireClaim(task);
+    const error = trunc(String(args.error ?? "unknown error"), 500);
+    task.error = error;
+    if (args.retryable && (task.attempts ?? 0) < 3) {
+      task.status = "queued";
+      task.claimId = null;
+      task.claimedAt = null;
+      const placeholder = findMessage(all, task.nodeId, task.pendingMessageId);
+      if (placeholder) {
+        placeholder.state = "pending";
+        try {
+          const p = JSON.parse(placeholder.payload || "{}");
+          placeholder.payload = JSON.stringify({ ...p, agentStatus: "queued" });
+        } catch {
+          // keep payload
+        }
+      }
+      await persist();
+      return { ok: true, duplicate: false, status: "queued", attempts: task.attempts };
+    }
+    task.status = "failed";
+    task.failedAt = now();
+    fillPlaceholder(
+      all,
+      task,
+      `Gang couldn't finish this one: ${error}. Send it again or ask in the Space.`,
+      "failed",
+    );
+    await persist();
+    return { ok: true, duplicate: false, status: "failed", attempts: task.attempts };
+  }
+
+  throw new Error(`Unknown agent action "${action}".`);
 }
 
 // ---- HTTP ---------------------------------------------------------------
@@ -888,6 +1564,7 @@ export default async function handler(req, res) {
       note: HOSTED_NOTE,
       setupRequired,
       dataImported,
+      agentConfigured: agentConfigured(),
       actions: "POST {action, args} to this endpoint; login required",
       time: now(),
     });
@@ -951,8 +1628,22 @@ export default async function handler(req, res) {
         data: {
           setupRequired: auth == null,
           authenticated: validSession(requestSession(req)),
+          agentConfigured: agentConfigured(),
         },
       });
+      return;
+    }
+
+    // Gang's poller: agent token header only. A user session does
+    // not open these, and the agent token is not a session — it
+    // falls through to the login check below and gets 401 there.
+    if (action.startsWith("__agent_")) {
+      if (!validAgentToken(req)) {
+        res.status(401).json({ error: "Agent token required." });
+        return;
+      }
+      const data = await handleAgent(action, args);
+      res.status(200).json({ data, changedData: action !== "__agent_list" && action !== "__agent_health" });
       return;
     }
 

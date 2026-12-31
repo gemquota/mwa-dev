@@ -89,12 +89,39 @@ excludes integration-bridge tables, connector operations, file
 preview contents and credential-shaped meta. Edits on the hosted
 hub persist in Blob storage across recycles and redeploys; it is a
 snapshot fork of the Space hub at import time, not a live sync —
-re-import to refresh (that overwrites hosted edits). No Muse
-agent runs on this host: messages save and route (loom scope +
-exactly-once enforced server-side), agent replies, sync and
+re-import to refresh (that overwrites hosted edits). Sync and
 connectors refuse honestly and stay in the Space. The read-only
 standalone shim (`client/src/standalone.tsx`, sample content) is
 only for `file:` / `?standalone=1` now.
+
+## Gang wired into the hosted hub
+
+Gang answers on the hosted hub through a durable agent-task queue
+(`mwa/agent-tasks.json` in the same private Blob store). Sending a
+message in any hosted thread queues a `reply` task with a bounded
+thread-context snapshot (last 20 messages); sending in a loom
+folder queues a `loom-route` task with its in-scope candidates.
+The UI shows the honest state — queued → Gang is working →
+handled — from the task status the server overlays on read.
+
+Gang's side is a hook (`mwa-hosted-agent`, 60s poll) in his Muse
+workspace: it runs `scripts/hosted-agent.mjs check` and wakes him
+only when tasks are queued, so replies land about a minute after
+sending. The woken worker claims each task and answers with the
+same CLI (`claim` / `reply` / `route` / `complete` / `fail`);
+loom routing reuses the server-validated exactly-once route
+(scope checked before delivery, receipt in the folder, Gang task
+queued in the target thread).
+
+Auth is split three ways: Dayne's password session reads/writes
+the hub but cannot reach the `__agent_*` actions; the agent token
+(`MWA_AGENT_TOKEN` in the Vercel project env, mirrored at
+`~/.config/mwa-dev/agent.token` chmod 600 on Gang's machine, never
+in git or the client) opens only `__agent_*` and is not a user
+login; the import token still gates `__import`. Claim, reply and
+route are idempotent (stable claim id / routing id), so a retried
+poller can never double-post. Rotate the agent token by replacing
+both copies and redeploying.
 
 Imported and verified 2026-12-31: 265 nodes, 38 chats, 4,054
 messages; unauthenticated data requests return 401; setup/login
