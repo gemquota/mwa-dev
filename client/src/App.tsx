@@ -813,6 +813,99 @@ function LiveApp() {
     };
   }, [state, query]);
 
+  // An open thread is a fixed-height column (see .thread-viewport
+  // in theme.css): pinned bars, message list the only scroller,
+  // composer flush above the host's bottom bar. While it is open
+  // the document itself must not scroll at all — on the moto the
+  // page scrolled below the textbox into empty space — and the
+  // column tracks visualViewport so an overlaying keyboard lifts
+  // the composer instead of covering it or leaving a gap.
+  const threadOpen = section === "chat" && chatId !== null && !searchResults;
+  useEffect(() => {
+    if (!threadOpen) return;
+    const root = document.documentElement;
+    const body = document.body;
+    const prev = {
+      rootOverflow: root.style.overflow,
+      bodyOverflow: body.style.overflow,
+      rootOverscroll: root.style.overscrollBehavior,
+      bodyOverscroll: body.style.overscrollBehavior,
+    };
+    // hidden, not clip: clip on html/body does not propagate to
+    // the viewport the way hidden does, and the document wheel-
+    // scrolled straight past it in probe. Programmatic scrolls
+    // that hidden still allows are caught by snapBack below.
+    root.style.overflow = "hidden";
+    body.style.overflow = "hidden";
+    root.style.overscrollBehavior = "none";
+    body.style.overscrollBehavior = "none";
+    window.scrollTo(0, 0);
+    const vv = window.visualViewport;
+    const update = () => {
+      if (!vv) return;
+      root.style.setProperty(
+        "--thread-vh",
+        `${vv.height + vv.offsetTop}px`,
+      );
+      // Keyboard overlaying an unchanged layout viewport: the
+      // host bottom bar sits behind it, so the column must not
+      // reserve space for it above the keys. When the layout
+      // viewport itself resizes (interactive-widget), innerHeight
+      // tracks visualViewport and the normal bottom reserve —
+      // safe-area only on hosted hosts — stays.
+      if (window.innerHeight - vv.height > 120) {
+        root.style.setProperty("--thread-bottom", "0px");
+      } else {
+        root.style.removeProperty("--thread-bottom");
+      }
+    };
+    update();
+    vv?.addEventListener("resize", update);
+    vv?.addEventListener("scroll", update);
+    // overflow:hidden stops user scrolling, but programmatic
+    // scrolls still land — notably the browser scrolling the
+    // focused textbox into view when the keyboard opens, which
+    // would leave the whole column shifted up with empty space
+    // under the composer and no way to scroll it back. The
+    // visualViewport tracking already keeps the composer above
+    // the keyboard, so snap the document back to the top.
+    const snapBack = (e: Event) => {
+      if (window.scrollY !== 0 || window.scrollX !== 0) {
+        window.scrollTo(0, 0);
+      }
+      // scrollIntoView can also shift overflow:hidden ancestors
+      // (the thread column itself) without touching window
+      // scroll. The message list is the only element allowed a
+      // scroll offset in a thread; reset the column/document.
+      const t = e.target;
+      if (
+        t instanceof HTMLElement &&
+        (t === root ||
+          t === body ||
+          t.classList.contains("thread-viewport")) &&
+        (t.scrollTop !== 0 || t.scrollLeft !== 0)
+      ) {
+        t.scrollTop = 0;
+        t.scrollLeft = 0;
+      }
+    };
+    document.addEventListener("scroll", snapBack, {
+      passive: true,
+      capture: true,
+    });
+    return () => {
+      document.removeEventListener("scroll", snapBack, { capture: true });
+      root.style.overflow = prev.rootOverflow;
+      body.style.overflow = prev.bodyOverflow;
+      root.style.overscrollBehavior = prev.rootOverscroll;
+      body.style.overscrollBehavior = prev.bodyOverscroll;
+      root.style.removeProperty("--thread-vh");
+      root.style.removeProperty("--thread-bottom");
+      vv?.removeEventListener("resize", update);
+      vv?.removeEventListener("scroll", update);
+    };
+  }, [threadOpen]);
+
   if (stateQuery.isPending) {
     return (
       <div className="min-h-screen bg-[var(--bg)] px-4 py-16 text-center">
@@ -846,10 +939,10 @@ function LiveApp() {
       ? folderPath(state.folders, openFolderId)
       : (SECTION_META.find((s) => s.id === section)?.label ?? "Mwa");
 
-  // An open chat thread is a fixed-height column: pinned thread top bar,
-  // scrolling message list, pinned reply UI. The page itself doesn't
-  // scroll, and the section header yields to the thread's own top bar.
-  const threadOpen = section === "chat" && chatId !== null && !searchResults;
+  // threadOpen (above) is a fixed-height column: pinned thread top
+  // bar, scrolling message list, pinned reply UI. The page itself
+  // doesn't scroll, and the section header yields to the thread's
+  // own top bar.
   const openChatNode =
     chatId !== null ? state.nodes.find((n) => n.id === chatId) : undefined;
   const drawerActive = drawerActiveSection(
@@ -891,7 +984,7 @@ function LiveApp() {
     <HubContext.Provider value={hub}>
       <div
         className={`${
-          threadOpen ? "h-dvh overflow-hidden" : "min-h-dvh"
+          threadOpen ? "thread-viewport" : "min-h-dvh"
         } bg-[var(--bg)] text-[var(--text)]`}
       >
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
@@ -907,7 +1000,7 @@ function LiveApp() {
               drawerOpen
                 ? "fixed inset-y-0 left-0 z-40 flex w-[85vw] max-w-xs shadow-2xl"
                 : "hidden"
-            } lg:sticky lg:top-0 lg:z-auto lg:h-dvh lg:w-64 lg:shrink-0 lg:shadow-none ${
+            } lg:sticky lg:top-0 lg:z-auto ${threadOpen ? "lg:h-full" : "lg:h-dvh"} lg:w-64 lg:shrink-0 lg:shadow-none ${
               railCollapsed ? "lg:hidden" : "lg:flex"
             }`}
           >
@@ -928,10 +1021,11 @@ function LiveApp() {
           <main
             className={
               threadOpen
-                ? // No bottom tab bar any more: safe-area padding only,
-                  // so the pinned reply UI sits at the real bottom.
-                  // Top safe area lives in the fixed top bar.
-                  "flex min-h-0 min-w-0 flex-1 flex-col px-4 pb-safe lg:pb-4"
+                ? // The thread column already ends above the host's
+                  // bottom bar (.thread-viewport), so no pb-safe here:
+                  // it would double-count the bar as empty space
+                  // under the composer. Just breathing room.
+                  "flex min-h-0 min-w-0 flex-1 flex-col px-4 pb-2 lg:pb-4"
                 : "min-w-0 flex-1 px-4 pb-safe-offset-6 lg:pb-10"
             }
           >

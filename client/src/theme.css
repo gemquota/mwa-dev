@@ -65,6 +65,40 @@
   }
 }
 
+/* Open thread column (2027-01-01): exactly the viewport the host
+   leaves us. The SDK root (.hatch-space-root) already pads the page
+   by --header-height on top and max(--bottom-padding, safe-area
+   bottom) below (Muse's tab/navigation bar), so a plain h-dvh
+   column inside it made the document taller than the viewport by
+   that padding — on Dayne's moto the page scrolled below the
+   composer into a large empty chunk. This is the SDK OneScreen
+   height formula: viewport minus header, top inset and bottom
+   bar, so the composer ends flush above the bar and the message
+   list is the only scroller. --thread-vh tracks visualViewport
+   while a thread is open (App.tsx) so an overlaying keyboard
+   lifts the composer with it; --thread-bottom drops to 0 then,
+   because the bottom bar is behind the keyboard and subtracting
+   it would leave a bar-sized gap above the keys. */
+.thread-viewport {
+  height: calc(
+    var(--thread-vh, 100dvh) - var(--header-height, 0px) -
+      var(--twsa-safe-area-inset-top, 0px) -
+      var(
+        --thread-bottom,
+        max(
+          var(--bottom-padding, 0px),
+          var(--twsa-safe-area-inset-bottom, 0px)
+        )
+      )
+  );
+  /* clip, not hidden: hidden is still a scroll container that
+     scrollIntoView (browser focusing the textbox) can shift,
+     leaving the column offset with empty space underneath. */
+  overflow: hidden;
+  overflow: clip;
+  overscroll-behavior: none;
+}
+
 .font-display { font-family: var(--font-display); }
 .font-mono2 { font-family: var(--font-mono); }
 
