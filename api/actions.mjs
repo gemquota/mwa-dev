@@ -53,7 +53,7 @@ async function blobGet(pathname) {
   if (!token) throw new Error("Hosted storage is not configured (no blob token).");
   const storeId = blobStoreId();
   const res = await fetch(
-    `https://${storeId}.private.blob.vercel-storage.com/${pathname}`,
+    `https://${storeId}.private.blob.vercel-storage.com/${pathname}?cache=0`,
     { headers: { authorization: `Bearer ${token}` }, cache: "no-store" },
   );
   if (res.status === 404) return null;
@@ -72,7 +72,7 @@ async function blobPut(pathname, value) {
         authorization: `Bearer ${token}`,
         "x-api-version": "12",
         "x-content-type": "application/json",
-        "x-access": "private",
+        "x-vercel-blob-access": "private",
         "x-add-random-suffix": "0",
         "x-allow-overwrite": "1",
         "x-cache-control-max-age": "60",
