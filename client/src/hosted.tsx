@@ -177,8 +177,9 @@ export function HostedGate({ children }: { children: ReactNode }) {
         <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
           Your real hub, hosted privately — and Gang is wired in.
           Send in any thread or loom folder and the message queues
-          durably; he polls about every minute and replies in-thread.
-          Sync and connectors still live in the Space.
+          durably; he usually picks it up within a minute (seconds
+          once you're talking) and replies in-thread. Sync and
+          connectors still live in the Space.
         </p>
 
         {state.phase === "checking" && (

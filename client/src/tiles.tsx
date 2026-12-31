@@ -468,6 +468,7 @@ export function TileTab({
   titleHint,
   meta,
   tiny = false,
+  prominent = false,
   children,
 }: {
   /** Item name for accessible labels. */
@@ -477,6 +478,12 @@ export function TileTab({
   titleHint?: string;
   meta?: ReactNode;
   tiny?: boolean;
+  /** Quarter-cell condensed folder: the tab is the only route
+   *  to the title/icons panel, so it renders bigger and in the
+   *  accent colour instead of reading as a border notch
+   *  (Dayne on the moto, 2026-12-31: the quarter cell "just
+   *  has the loom button"). */
+  prominent?: boolean;
   /** The item's icons, centred under the title. */
   children?: ReactNode;
 }) {
@@ -575,12 +582,16 @@ export function TileTab({
             : `Show title and actions for ${label}`
         }
         title={open ? "Hide title and actions" : "Title and actions"}
-        className="grid place-items-center rounded-b-[10px] border border-t-0 border-[var(--border)] bg-[var(--raised)]/95 text-[var(--dim)] shadow-sm"
+        className={`grid place-items-center rounded-b-[10px] border border-t-0 shadow-sm ${
+          prominent
+            ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]"
+            : "border-[var(--border)] bg-[var(--raised)]/95 text-[var(--dim)]"
+        }`}
         style={{
           minHeight: 0,
           minWidth: 0,
-          width: tiny ? 30 : 38,
-          height: tiny ? 15 : 18,
+          width: prominent ? 32 : tiny ? 30 : 38,
+          height: prominent ? 15 : tiny ? 15 : 18,
         }}
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => {
@@ -594,7 +605,7 @@ export function TileTab({
         }}
       >
         <ChevronDown
-          size={tiny ? 12 : 14}
+          size={prominent ? 14 : tiny ? 12 : 14}
           aria-hidden
           className={`transition-transform duration-200 ${open ? "rotate-180" : ""}`}
         />
@@ -2163,12 +2174,13 @@ export function NodeTile({
     // the open button, so long-pressing them drags the thread
     // like anywhere else; tapping them still clicks.
     const shortRow = h < 1 && w >= 1;
-    // Quarter cell (~60px on a phone): the persistent buttons
-    // get MORE room, not less — 28px hit targets spread across
-    // the cell bottom, icon and one-line title shrunk above
-    // them, nothing overlapping (ChatGPT review, 2026-12-31).
+    // Quarter cell (57px on a 390px phone, measured): the
+    // persistent buttons get MORE room, not less — 26px hit
+    // targets spread across the cell bottom (28px squeezed to
+    // 26 wide in the 53px inner width), icon and one-line
+    // title shrunk above them, nothing overlapping.
     const quarter = w < 1 && h < 1;
-    const btnPx = quarter ? 28 : tiny ? 20 : shortRow ? 24 : 28;
+    const btnPx = quarter ? 26 : tiny ? 20 : shortRow ? 24 : 28;
     const threadTitle = (
       <span
         title="Long-press anywhere on the thread to move or resize"

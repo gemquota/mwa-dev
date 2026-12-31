@@ -282,12 +282,19 @@ function LiveApp() {
     // the effective cadence, so the page stays still between landings.
     refetchInterval: (query) => {
       const sync = query.state.data?.sync;
-      return sync &&
+      if (
+        sync &&
         (sync.syncPendingAt ||
           sync.chatSyncPendingAt ||
           sync.chatDiscoveryPendingAt)
-        ? STATE_MIN_REFETCH_MS
-        : 60000;
+      ) {
+        return STATE_MIN_REFETCH_MS;
+      }
+      // Hosted hub: each getState is a Blob read against a capped
+      // budget and nothing syncs there — 3 min idle poll instead
+      // of 1 min (thread view still polls faster while Gang is
+      // working). Live Space cadence unchanged.
+      return isHostedHost() ? 180000 : 60000;
     },
   });
   const [restored] = useState<PersistedNav | null>(loadNav);

@@ -16,11 +16,36 @@
 // sending a message in a hosted thread (or loom folder) saves the
 // message, drops a pending placeholder, and queues a task with a
 // bounded thread-context snapshot. Gang's poller (a hook in his
-// Muse workspace, ~60s cadence) claims tasks over token-gated
-// __agent_* actions (MWA_AGENT_TOKEN env var, never in git or the
-// client, not usable as a user login) and posts the reply / loom
-// route back into the thread — exactly-once by claim id and
-// routing id. Sync/connector actions still refuse honestly: those
+// Muse workspace) claims tasks over token-gated __agent_* actions
+// (MWA_AGENT_TOKEN env var, never in git or the client, not usable
+// as a user login) and posts the reply / loom route back into the
+// thread — exactly-once by claim id and routing id.
+//
+// Polling economics (2026-12-31, Dayne: "Is that 1m polling gunna
+// get throttled tho"): yes, it would have. Vercel Hobby Blob caps
+// are ~10k simple ops/month and ~2k advanced; the original check
+// read hub+messages+tasks every minute = ~129,600 simple ops/month,
+// blowing the cap in ~2.3 days. Function invocations were never the
+// problem (~43k/month at 1/min vs 1M; even 5s polls 24/7 would be
+// ~518k, over half the cap before app traffic). So
+// __agent_check/__agent_health now answer from an in-memory queue
+// flag updated whenever this instance loads or mutates the tasks
+// doc — zero Blob ops — and re-verify against the tasks doc at
+// most once per AGENT_CHECK_VERIFY_MS (15 min, one simple op,
+// tasks doc only). The flag is only a wake optimisation; the
+// durable task stays in Blob. A recycled/cold instance has no
+// flag, so its first check pays that one verify read; a send
+// landing on a different instance than the poller is discovered
+// at the next verify at the latest. The hook side is adaptive
+// (scripts/hosted-agent.mjs check --adaptive --watch-secs 55):
+// ~60s checks idle, 5s checks inside a 30-min active window after
+// recent activity, and 15-min idle if every check is paying a
+// verify read (cold-instance churn) — idle Blob reads bounded to
+// ~2,880/month either way, modelled invocations ~63k/month.
+// Honest latency: first message after a quiet spell usually
+// discovered within ~1 min, worst case ~15 min (recycle + verify
+// window); once talking, ~5s discovery plus the agent run.
+// Sync/connector actions still refuse honestly: those
 // stay in the Space. Everything else (threads, cloths, spaces,
 // work, layout) reads and writes the real imported hub and
 // persists across function recycles and redeploys.
@@ -32,7 +57,7 @@
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 
 const HOSTED_NOTE =
-  "Hosted hub: your real imported data, private behind your password. Gang is wired in — messages queue durably and he replies in-thread via his poller (about a minute). Sync and connectors stay in the mwa-dev Space.";
+  "Hosted hub: your real imported data, private behind your password. Gang is wired in — messages queue durably and he replies in-thread via his poller (usually picked up within a minute, seconds once you're talking). Sync and connectors stay in the mwa-dev Space.";
 
 const BLOB_API = "https://blob.vercel-storage.com";
 const HUB_PATH = "mwa/hub.json";
@@ -212,6 +237,78 @@ function makeNode(hub, kind, title, body, meta, extra = {}) {
 
 const CLAIM_STALE_MS = 15 * 60 * 1000;
 const AGENT_TASK_RETENTION_MS = 30 * 24 * 3600 * 1000;
+
+// Idle-check economics: __agent_check answers from this in-memory
+// flag (no Blob read) and re-verifies against the tasks doc at
+// most once per verify interval. Env override exists for the
+// local op-counting verification script; clamped so a stray env
+// value cannot turn polling back into a Blob-read firehose.
+const AGENT_CHECK_VERIFY_MS = Math.min(
+  60 * 60 * 1000,
+  Math.max(
+    1000,
+    Number(process.env.MWA_AGENT_CHECK_VERIFY_MS) || 15 * 60 * 1000,
+  ),
+);
+
+// {counts, claimedAtMs: number[], at} — refreshed every time this
+// instance loads or mutates the tasks doc, so a send/claim/reply
+// handled here is visible to the next check here for free. Null
+// after a recycle: the first check then pays one verify read.
+let agentQueueCache = null;
+
+function noteAgentTasks(doc) {
+  const counts = { queued: 0, claimed: 0, done: 0, failed: 0 };
+  const claimedAtMs = [];
+  for (const t of doc.tasks ?? []) {
+    if (counts[t.status] !== undefined) counts[t.status]++;
+    if (t.status === "claimed") {
+      const at = Date.parse(t.claimedAt ?? "");
+      if (Number.isFinite(at)) claimedAtMs.push(at);
+    }
+  }
+  agentQueueCache = { counts, claimedAtMs, at: Date.now() };
+  return counts;
+}
+
+function agentCheckPayload(cache, verified) {
+  const nowMs = Date.now();
+  // A claim older than CLAIM_STALE_MS means the worker died; it
+  // must wake the poller again (claim reclaims it), and staleness
+  // is computable from the cached timestamps with no Blob read.
+  const staleClaimed = cache.claimedAtMs.filter(
+    (at) => nowMs - at > CLAIM_STALE_MS,
+  ).length;
+  return {
+    ok: true,
+    configured: true,
+    counts: cache.counts,
+    queued: cache.counts.queued,
+    claimed: cache.counts.claimed,
+    staleClaimed,
+    wake: cache.counts.queued + staleClaimed,
+    cached: !verified,
+    verified,
+    cacheAgeMs: nowMs - cache.at,
+    verifyIntervalMs: AGENT_CHECK_VERIFY_MS,
+    nextVerifyInMs: Math.max(0, AGENT_CHECK_VERIFY_MS - (nowMs - cache.at)),
+    time: now(),
+  };
+}
+
+/** The cheap idle check: zero Blob ops while the in-memory flag
+ *  is younger than the verify interval; otherwise exactly one
+ *  simple op (the tasks doc only — never hub/messages). */
+async function agentCheck() {
+  const cache = agentQueueCache;
+  if (cache && Date.now() - cache.at < AGENT_CHECK_VERIFY_MS) {
+    return agentCheckPayload(cache, false);
+  }
+  const doc = (await blobGet(AGENT_TASKS_PATH)) ?? { tasks: [] };
+  doc.tasks = doc.tasks ?? [];
+  noteAgentTasks(doc);
+  return agentCheckPayload(agentQueueCache, true);
+}
 
 function agentConfigured() {
   return (process.env.MWA_AGENT_TOKEN ?? "").length >= 32;
@@ -660,8 +757,11 @@ async function handle(action, args) {
     return messages;
   };
   const loadTasks = async () => {
-    if (!tasksDoc) tasksDoc = (await blobGet(AGENT_TASKS_PATH)) ?? { tasks: [] };
-    tasksDoc.tasks = tasksDoc.tasks ?? [];
+    if (!tasksDoc) {
+      tasksDoc = (await blobGet(AGENT_TASKS_PATH)) ?? { tasks: [] };
+      tasksDoc.tasks = tasksDoc.tasks ?? [];
+      noteAgentTasks(tasksDoc);
+    }
     return tasksDoc;
   };
   const appendMessage = async (nodeId, role, body, state = "done", payload = {}) => {
@@ -696,7 +796,13 @@ async function handle(action, args) {
       break;
     case "getThread": {
       const all = await loadMessages();
-      const doc = await loadTasks();
+      // Only pay the tasks-doc read when this thread actually has
+      // hosted-agent payloads to overlay (Blob simple ops are the
+      // scarce budget; most thread opens have none).
+      const hasAgentPayload = (all[args.nodeId] ?? []).some((m) =>
+        String(m.payload ?? "").includes('"agentTaskId"'),
+      );
+      const doc = hasAgentPayload ? await loadTasks() : { tasks: [] };
       const byId = new Map(doc.tasks.map((t) => [t.id, t]));
       // Overlay live agent-task status onto stored payloads so the
       // UI's queued/working/handled labels can never go stale, and
@@ -1289,6 +1395,10 @@ async function handle(action, args) {
       throw HOSTED_REFUSAL(action);
   }
 
+  // Refresh the idle-check flag from whatever tasks doc this
+  // request loaded/mutated, so the poller's next check on this
+  // instance sees a just-queued task with no Blob read.
+  if (tasksDoc) noteAgentTasks(tasksDoc);
   // Tasks first: a queued task with a missing placeholder still
   // gets its reply appended by the agent path, while a placeholder
   // with no task would strand the UI in "working" forever.
@@ -1310,25 +1420,44 @@ async function handle(action, args) {
 // duplicate no-ops, so a retried poller can never double-post.
 
 async function handleAgent(action, args) {
-  const hub = await blobGet(HUB_PATH);
-  if (!hub) throw new Error("Hosted hub has no imported data yet.");
-  const all = (await blobGet(MESSAGES_PATH)) ?? {};
+  // Health/check are the poll path: cached flag, zero Blob ops in
+  // steady state (see agentCheck). List pays one tasks-doc read.
+  // Neither touches hub/messages — the original versions read all
+  // three docs per poll, which is what would have throttled.
+  if (action === "__agent_health" || action === "__agent_check") {
+    return agentCheck();
+  }
   const doc = (await blobGet(AGENT_TASKS_PATH)) ?? { tasks: [] };
   doc.tasks = doc.tasks ?? [];
-  const counts = { queued: 0, claimed: 0, done: 0, failed: 0 };
-  for (const t of doc.tasks) if (counts[t.status] !== undefined) counts[t.status]++;
+  const counts = noteAgentTasks(doc);
 
-  if (action === "__agent_health") {
-    return { ok: true, configured: true, counts, time: now() };
-  }
   if (action === "__agent_list") {
     const limit = Math.min(Math.max(Number(args.limit) || 50, 1), 200);
     const rows = doc.tasks
       .filter((t) => !args.status || t.status === args.status)
       .slice(-limit)
       .map(taskSummary);
-    return { ok: true, counts, tasks: rows };
+    return { ok: true, counts, tasks: rows, cached: false, verified: true };
   }
+
+  // Work actions load only the docs they actually mutate: claim /
+  // reply / complete / fail need tasks+messages (hub only if a
+  // reply placeholder vanished and a message must be appended);
+  // route needs all three. Every skipped doc is a saved Blob op
+  // (reads are simple ops, writes advanced — both capped).
+  let hub = null;
+  let all = null;
+  const loadHub = async () => {
+    if (!hub) {
+      hub = await blobGet(HUB_PATH);
+      if (!hub) throw new Error("Hosted hub has no imported data yet.");
+    }
+    return hub;
+  };
+  const loadAll = async () => {
+    if (!all) all = (await blobGet(MESSAGES_PATH)) ?? {};
+    return all;
+  };
 
   const claimId = String(args.claimId ?? "");
   const requireClaim = (task) => {
@@ -1344,10 +1473,13 @@ async function handleAgent(action, args) {
   };
   const persist = async () => {
     pruneTasks(doc);
+    noteAgentTasks(doc);
     await blobPut(AGENT_TASKS_PATH, doc);
-    await blobPut(MESSAGES_PATH, all);
-    hub.updatedAt = now();
-    await blobPut(HUB_PATH, hub);
+    if (all) await blobPut(MESSAGES_PATH, all);
+    if (hub) {
+      hub.updatedAt = now();
+      await blobPut(HUB_PATH, hub);
+    }
   };
 
   if (action === "__agent_claim") {
@@ -1386,6 +1518,7 @@ async function handleAgent(action, args) {
     task.claimedBy = trunc(args.worker ?? "gang-poller", 80);
     task.claimedAt = now();
     task.attempts = (task.attempts ?? 0) + 1;
+    await loadAll();
     const placeholder = findMessage(all, task.nodeId, task.pendingMessageId);
     if (placeholder) {
       try {
@@ -1396,7 +1529,7 @@ async function handleAgent(action, args) {
       }
     }
     await persist();
-    return { ok: true, task, duplicate: false, counts };
+    return { ok: true, task, duplicate: false, counts: agentQueueCache.counts };
   }
 
   const task = doc.tasks.find((t) => t.id === args.taskId) ?? null;
@@ -1408,10 +1541,15 @@ async function handleAgent(action, args) {
     }
     const reply = String(args.reply ?? "").trim();
     if (!reply) throw new Error("Reply is empty.");
+    await loadAll();
     const filled = fillPlaceholder(all, task, reply.slice(0, 60000));
+    // Hub doc only when the placeholder vanished and a fresh
+    // message id must be minted; the normal fill path skips the
+    // hub read+write entirely (Dayne's send already bumped the
+    // thread's updatedAt, so list ordering is unaffected).
     const msg =
       filled ??
-      appendMsg(hub, all, task.nodeId, "assistant", reply.slice(0, 60000), "done", {
+      appendMsg(await loadHub(), all, task.nodeId, "assistant", reply.slice(0, 60000), "done", {
         hostedAgent: true,
         agentTaskId: task.id,
         agentStatus: "done",
@@ -1420,8 +1558,6 @@ async function handleAgent(action, args) {
     task.completedAt = now();
     task.replyMessageId = msg.id;
     task.error = "";
-    const node = (hub.nodes ?? []).find((n) => n.id === task.nodeId);
-    if (node) node.updatedAt = now();
     await persist();
     return { ok: true, duplicate: false, replyMessageId: msg.id };
   }
@@ -1440,6 +1576,8 @@ async function handleAgent(action, args) {
       throw new Error("Only loom-route tasks can route; reply in-thread instead.");
     }
     const routingId = `hosted-loom-${task.id}`;
+    await loadHub();
+    await loadAll();
     const routed = routeLoomInternal(hub, all, doc, {
       routingId,
       text: task.text,
@@ -1470,6 +1608,7 @@ async function handleAgent(action, args) {
     const state = requireClaim(task);
     if (state === "done") return { ok: true, duplicate: true };
     const note = String(args.note ?? "").trim();
+    await loadAll();
     if (note) {
       fillPlaceholder(all, task, note.slice(0, 60000));
     } else {
@@ -1489,6 +1628,7 @@ async function handleAgent(action, args) {
     requireClaim(task);
     const error = trunc(String(args.error ?? "unknown error"), 500);
     task.error = error;
+    await loadAll();
     if (args.retryable && (task.attempts ?? 0) < 3) {
       task.status = "queued";
       task.claimId = null;
@@ -1643,7 +1783,13 @@ export default async function handler(req, res) {
         return;
       }
       const data = await handleAgent(action, args);
-      res.status(200).json({ data, changedData: action !== "__agent_list" && action !== "__agent_health" });
+      res.status(200).json({
+        data,
+        changedData:
+          action !== "__agent_list" &&
+          action !== "__agent_health" &&
+          action !== "__agent_check",
+      });
       return;
     }
 

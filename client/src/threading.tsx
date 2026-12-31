@@ -21,7 +21,9 @@
 // is one tile; filing/nesting grows the border to wrap its
 // contents. The ultimate condensed form shrinks a cloth to a
 // quarter grid cell (0.5x0.5): the loom centred, optionally
-// ringed by a little dot/icon per thread inside. So related
+// flanked by little dot/icons per thread inside, its name a
+// tiny label along the bottom and a prominent ∨ tab — never
+// just a loom button. So related
 // side chats stay manageable: one quarter cell per group, one
 // conversation with its folder.
 //
@@ -1056,10 +1058,20 @@ export function LoomIconButton({
 export function FolderLabel({
   cloth,
   compact = false,
+  tiny = false,
+  suffix,
   at = "bottom",
 }: {
   cloth: Cloth;
   compact?: boolean;
+  /** Quarter cell with thread dots off: contents count after
+   *  the name, so the cell still says something is inside. */
+  suffix?: string;
+  /** Quarter-cell condensed folder: name only, squeezed to one
+   *  short line along the bottom edge. It stays visible (and
+   *  stays the long-press move/resize handle) instead of the
+   *  cell reading as just a loom button. */
+  tiny?: boolean;
   at?: "bottom" | "top";
 }) {
   const openRouter = useOpenRouter();
@@ -1069,11 +1081,15 @@ export function FolderLabel({
       data-tile-title
       aria-label={`Talk to the ${cloth.name} folder — messages route automatically to the right thread inside`}
       title={`Talk to ${cloth.name} · long-press the title to move or resize`}
-      className={`font-display absolute z-30 flex max-w-[calc(100%-0.5rem)] items-center gap-1 truncate rounded-full bg-[var(--surface)]/92 font-bold leading-tight text-[var(--text)] shadow-sm ${
-        compact ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-0.5 text-[11px]"
+      className={`font-display absolute z-30 flex items-center gap-1 truncate rounded-full bg-[var(--surface)]/92 font-bold leading-tight text-[var(--text)] shadow-sm ${
+        tiny
+          ? "max-w-[calc(100%-0.25rem)] px-1 py-0 text-[9px] leading-[11px]"
+          : compact
+            ? "max-w-[calc(100%-0.5rem)] px-1.5 py-0.5 text-[10px]"
+            : "max-w-[calc(100%-0.5rem)] px-2 py-0.5 text-[11px]"
       } ${
         at === "bottom"
-          ? "bottom-1 left-1/2 -translate-x-1/2"
+          ? `${tiny ? "bottom-0.5" : "bottom-1"} left-1/2 -translate-x-1/2`
           : "left-9 top-1"
       }`}
       style={{ minHeight: 0 }}
@@ -1082,8 +1098,13 @@ export function FolderLabel({
         openRouter.mutate(cloth.id);
       }}
     >
-      <span aria-hidden>📁</span>
+      {!tiny && <span aria-hidden>📁</span>}
       <span className="truncate">{cloth.name}</span>
+      {suffix && (
+        <span aria-hidden className="font-mono2 shrink-0 text-[var(--dim)]">
+          {suffix}
+        </span>
+      )}
     </button>
   );
 }
@@ -1096,7 +1117,7 @@ export function ClothFolderChrome({
   detailOpen = false,
   labelAt = "bottom",
   hideCornerLoom = false,
-  hideLabel = false,
+  condensed = false,
   onChip,
   onOpenDetail,
   onOpenFullscreen,
@@ -1110,9 +1131,11 @@ export function ClothFolderChrome({
   labelAt?: "bottom" | "top";
   /** Condensed quarter cell: the loom is centred instead. */
   hideCornerLoom?: boolean;
-  /** Condensed quarter cell: no room for the name — the tab
-   *  expands it, and its panel title is the long-press handle. */
-  hideLabel?: boolean;
+  /** Condensed quarter cell: the ∨ tab renders prominent and
+   *  the name shrinks to a tiny label along the bottom edge
+   *  (still the long-press handle) rather than disappearing —
+   *  without them the cell reads as just a loom button. */
+  condensed?: boolean;
   onChip: (chip: DragChip | null) => void;
   onOpenDetail?: () => void;
   onOpenFullscreen?: () => void;
@@ -1194,6 +1217,7 @@ export function ClothFolderChrome({
         onTitleClick={() => openRouter.mutate(cloth.id)}
         titleHint={`Talk to the ${cloth.name} folder — messages route automatically · long-press the title to move or resize`}
         tiny={compact}
+        prominent={condensed}
         meta={
           <span className="mt-0.5 block text-center text-[11px] leading-tight text-[var(--dim)]">
             {cloth.kind} folder · {counts}
@@ -1244,22 +1268,40 @@ export function ClothFolderChrome({
           onOpenSettings,
           )}
       </TileTab>
-      {!hideLabel && (
-        <FolderLabel cloth={cloth} compact={compact} at={labelAt} />
-      )}
+      <FolderLabel
+        cloth={cloth}
+        compact={compact}
+        tiny={condensed}
+        suffix={
+          condensed && !cloth.threadDots
+            ? (() => {
+                const n =
+                  cloth.kind === "cloth" ? direct.length : children.length;
+                return n > 0 ? `·${n}` : undefined;
+              })()
+            : undefined
+        }
+        at={labelAt}
+      />
     </>
   );
 }
 
 /**
  * The ultimate condensed form: a cloth (or tapestry) shrunk to a
- * quarter grid cell (0.5x0.5). Just its rounded border, the loom
- * centred — tap it (or the folder name) and talk to the folder,
- * messages route automatically — optionally ringed by a little
- * dot/icon for each thread inside (each cloth, for a tapestry),
- * tappable to open that thread/cloth directly. The ∨ tab still
- * expands title and icons downward; long-press the title to
- * move it or grow the border back out with its resize button.
+ * quarter grid cell (0.5x0.5). Its rounded border, the loom
+ * centred a little above middle — tap it (or the folder name)
+ * and talk to the folder, messages route automatically —
+ * optionally flanked by a little dot/icon for each thread
+ * inside (each cloth, for a tapestry; up to four shown, the
+ * tab panel states the full count), tappable to open that
+ * thread/cloth directly. The name stays as a tiny label along
+ * the bottom edge (with a ·N count when dots are off)
+ * and the ∨ tab renders prominent: without them an empty or
+ * dots-off cell read as just a loom button with no identity and
+ * no visible way to expand it (Dayne, moto g57, 2026-12-31).
+ * Long-press the name label (or the tab panel's title) to move
+ * it or grow the border back out with its resize button.
  */
 export function CondensedCloth({
   cloth,
@@ -1292,22 +1334,33 @@ export function CondensedCloth({
           label: `Open ${child.kind} ${child.name} (inside ${cloth.name})`,
           child,
         }));
-  const shown = cloth.threadDots ? dots.slice(0, 12) : [];
-  const overflow = cloth.threadDots ? dots.length - shown.length : 0;
+  // A quarter cell is ~57px on a phone (47px inside the
+  // border): tab, loom and name label stack with no overlap,
+  // and dots flank the loom (two a side at most) instead of
+  // ringing it under the tab and label.
+  const shown = cloth.threadDots ? dots.slice(0, 4) : [];
+  const dotPos =
+    shown.length <= 2
+      ? [
+          { left: 11, top: 52 },
+          { left: 89, top: 52 },
+        ]
+      : [
+          { left: 11, top: 43 },
+          { left: 89, top: 43 },
+          { left: 11, top: 63 },
+          { left: 89, top: 63 },
+        ];
   return (
     <div
       role="group"
       aria-label={`${cloth.kind} ${cloth.name}, condensed to a quarter cell with ${dots.length} ${cloth.kind === "cloth" ? "thread" : "cloth"}${dots.length === 1 ? "" : "s"} inside`}
-      title={`${cloth.name} — quarter cell folder. Tap the loom to talk to it; the ∨ tab expands its title and icons, long-press that title to move or resize.`}
+      title={`${cloth.name} — quarter cell folder. Tap the loom or its name to talk to it; the ∨ tab expands its title and icons, long-press the name to move or resize.`}
       className="relative h-full w-full"
     >
       {shown.map((dot, i) => {
-        // Offset half a step so no dot hides under the ∨ tab.
-        const angle =
-          (-90 + ((i + 0.5) * 360) / Math.max(1, shown.length)) *
-          (Math.PI / 180);
-        const left = 50 + 36 * Math.cos(angle);
-        const top = 54 + 34 * Math.sin(angle);
+        const pos = dotPos[i] ?? { left: 11, top: 52 };
+        const { left, top } = pos;
         const art = "thread" in dot ? nodeArt(dot.thread) : null;
         return (
           <button
@@ -1320,8 +1373,8 @@ export function CondensedCloth({
             style={{
               minHeight: 0,
               minWidth: 0,
-              width: 15,
-              height: 15,
+              width: 10,
+              height: 10,
               left: `${left}%`,
               top: `${top}%`,
             }}
@@ -1334,11 +1387,11 @@ export function CondensedCloth({
             {art?.iconImg ? (
               <img src={art.iconImg} alt="" loading="lazy" className="h-full w-full object-cover" />
             ) : "thread" in dot ? (
-              <NodeGlyph node={dot.thread} size={9} />
+              <NodeGlyph node={dot.thread} size={7} />
             ) : (
               <span
                 aria-hidden
-                className="block h-[7px] w-[7px] rounded-full"
+                className="block h-[6px] w-[6px] rounded-full"
                 style={{
                   background:
                     dot.child.kind === "tapestry"
@@ -1350,19 +1403,11 @@ export function CondensedCloth({
           </button>
         );
       })}
-      {overflow > 0 && (
-        <span
-          aria-hidden
-          className="font-mono2 absolute bottom-0 right-0.5 z-10 text-[9px] font-bold text-[var(--dim)]"
-        >
-          +{overflow}
-        </span>
-      )}
-      <span className="absolute left-1/2 top-[54%] z-20 -translate-x-1/2 -translate-y-1/2">
+      <span className="absolute left-1/2 top-[52%] z-20 -translate-x-1/2 -translate-y-1/2">
         <LoomIconButton
           clothId={cloth.id}
           active={Boolean(router)}
-          size={26}
+          size={20}
           onChip={onChip}
           label={`Talk to the ${cloth.name} folder — messages route automatically to its threads`}
         />
@@ -1372,7 +1417,7 @@ export function CondensedCloth({
         router={router}
         compact
         hideCornerLoom
-        hideLabel
+        condensed
         onChip={onChip}
         onOpenDetail={
           onSelectCloth ? () => onSelectCloth(cloth.id) : undefined
@@ -2761,9 +2806,9 @@ export function ClothSettingsSheet({
           <span className="min-w-0 flex-1 text-xs text-[var(--dim)]">
             Shrink this {cloth.kind} to a quarter cell (long-press its
             title, drag its resize button to 0.5×0.5) and it condenses to the loom
-            centred
+            centred, its name along the bottom
             {cloth.threadDots
-              ? `, ringed by a dot for each ${cloth.kind === "cloth" ? "thread" : "cloth"} inside`
+              ? `, flanked by dots for the ${cloth.kind === "cloth" ? "threads" : "cloths"} inside`
               : ""}
             . Talk to the folder and messages route automatically
             to the right threads.

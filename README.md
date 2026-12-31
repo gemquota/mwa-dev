@@ -104,14 +104,63 @@ folder queues a `loom-route` task with its in-scope candidates.
 The UI shows the honest state — queued → Gang is working →
 handled — from the task status the server overlays on read.
 
-Gang's side is a hook (`mwa-hosted-agent`, 60s poll) in his Muse
-workspace: it runs `scripts/hosted-agent.mjs check` and wakes him
-only when tasks are queued, so replies land about a minute after
-sending. The woken worker claims each task and answers with the
-same CLI (`claim` / `reply` / `route` / `complete` / `fail`);
-loom routing reuses the server-validated exactly-once route
-(scope checked before delivery, receipt in the folder, Gang task
-queued in the target thread).
+Gang's side is a hook (`mwa-hosted-agent`, 60s fire) in his Muse
+workspace: it runs `scripts/hosted-agent.mjs check --adaptive
+--watch-secs 55` and wakes him only when work is queued. The
+woken worker claims each task and answers with the same CLI
+(`claim` / `reply` / `route` / `complete` / `fail`); loom routing
+reuses the server-validated exactly-once route (scope checked
+before delivery, receipt in the folder, Gang task queued in the
+target thread).
+
+### Polling economics (why the check is a function, not a Blob read)
+
+Dayne asked whether 1-minute polling would get throttled, whether
+the function itself can check for new messages to relay, and
+whether polls can run every 5s. Answers, measured by
+`scripts/verify-hosted-polling.mjs` (mocked Blob, op counting):
+
+- **Old design would throttle.** The original check read
+  hub+messages+tasks every minute: ~129,600 Blob simple
+  ops/month against the ~10k Hobby cap — cap blown in ~2.3 days,
+  before normal app reads. Function invocations were never the
+  constraint (~43k/month at 1/min vs 1M).
+- **The function is the relay check.** `__agent_check` /
+  `__agent_health` answer from an in-memory queue flag set
+  whenever the instance loads or mutates the tasks doc (send,
+  claim, reply…): **zero Blob ops per idle poll**. A bounded
+  reconciliation read of the tasks doc only (1 simple op) runs at
+  most every 15 min, and on a cold/recycled instance's first
+  check. The flag is only a wake optimisation — the durable task
+  stays in Blob; a send landing on a different instance than the
+  poller is discovered at the next reconciliation at the latest.
+  Stale claims (>15 min, worker died) also wake the poller,
+  computed from cached timestamps with no read.
+- **5s polls, adaptively.** 5s 24/7 = ~518,400 invocations/month
+  (52% of the 1M cap before app traffic, plus hook/node spawn
+  overhead). Instead: ~60s checks idle, 5s checks inside a
+  30-min active window after recent activity (watch loop per
+  hook fire), and a cold-churn guard — if every check pays a
+  verify read, idle backs off to 15 min. Modelled: ~63k
+  invocations/month (6.3% of cap) at 2 sessions/day; idle Blob
+  verify reads ≤2,880 simple ops/month either way. Cached-check
+  handler time measured ~0.03ms locally (indicative only; Vercel
+  Active CPU billing not measured).
+- **Latency, honestly:** first message after a quiet spell
+  usually discovered within ~1 min, worst case ~15 min (recycle
+  + reconciliation window); once talking, ~5s discovery. Agent
+  run time is on top of both.
+- **Budget including app use** (30-day model; per-exchange ops
+  measured: send 3 reads+3 writes, claim 2+2, reply 2+2 — claim/
+  reply skip the hub doc; hosted client polls getState at 180s,
+  pending thread at 45s; getThread reads the tasks doc only when
+  the thread has agent payloads). Typical (app open 1h/day, 10
+  thread opens, 10 mutations, 3 exchanges/day): ~6,600 simple /
+  ~930 advanced. Heavy (2h, 20, 20, 5/day): ~9,750 simple /
+  ~1,650 advanced — under the ~10k/~2k caps, but simple-op
+  headroom is thin at heavy use; the next lever if that bites is
+  consolidating the three Blob docs or a paid tier, not faster
+  polling.
 
 Auth is split three ways: Dayne's password session reads/writes
 the hub but cannot reach the `__agent_*` actions; the agent token

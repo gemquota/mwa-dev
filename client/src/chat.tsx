@@ -43,7 +43,7 @@ import {
 } from "lucide-react";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
-import { api, type ApiResponse } from "./api";
+import { api, isHostedHost, type ApiResponse } from "./api";
 import { Markdown } from "./markdown";
 import {
   ReorderBar,
@@ -3110,7 +3110,11 @@ function Conversation({
         data.messages.some((m) => m.state === "pending") ||
         queuedInFlight ||
         data.workItems.some((w) => w.status === "working");
-      return busy ? 8000 : false;
+      // Hosted hub: every thread refetch is Blob reads against a
+      // capped budget, and Gang's reply latency there is minutes,
+      // not seconds — poll at 45s instead of 8s. Live Space
+      // cadence unchanged.
+      return busy ? (isHostedHost() ? 45000 : 8000) : false;
     },
   });
 
@@ -4447,7 +4451,7 @@ function MessageBubble({
       ? hostedAgent
         ? agentStatus === "claimed"
           ? "Gang is working on it"
-          : "queued for Gang — he polls about every minute"
+          : "queued for Gang"
         : agentTask && gangWorkId
         ? `queued for Gang · work item #${gangWorkId}${syncNote ? ` · ${syncNote}` : ""}`
         : dispatchedAt
@@ -4481,7 +4485,7 @@ function MessageBubble({
             {hostedAgent
               ? agentStatus === "claimed"
                 ? "Gang is working — reply lands here when he finishes."
-                : "Queued for Gang — he polls the hosted hub about every minute and replies here."
+                : "Queued for Gang — he usually picks it up within a minute (seconds once you're talking), then replies here."
               : "Agent is working — reply lands here when it finishes. Progress shows in the work tracker above."}
           </p>
         ) : (
