@@ -95,3 +95,10 @@ exactly-once enforced server-side), agent replies, sync and
 connectors refuse honestly and stay in the Space. The read-only
 standalone shim (`client/src/standalone.tsx`, sample content) is
 only for `file:` / `?standalone=1` now.
+
+Imported and verified 2026-12-31: 265 nodes, 38 chats, 4,054
+messages; unauthenticated data requests return 401; setup/login
+and a mutation surviving redeploy were exercised live, then auth
+was reset so Dayne claims the hub with `MWA_SETUP_CODE` and his
+own password. The private-access Blob header fix is commit
+825d280.
