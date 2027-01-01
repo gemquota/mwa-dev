@@ -118,7 +118,7 @@ uses AES-256-GCM and is written with owner-only file permissions.
 
 Set these environment variables locally (never commit them):
 
-- `BLOB_READ_WRITE_TOKEN` and `BLOB_STORE_ID` for the private Blob store.
+- `BLOB_READ_WRITE_TOKEN` for the private Blob store; set `BLOB_STORE_ID`\n  only if the store ID cannot be inferred from the token.
 - `MWA_LOCK_REST_URL` and `MWA_LOCK_REST_TOKEN` for the same Upstash Redis
   lock used by the hosted API.
 - `MWA_BACKUP_KEY`: 64 hex characters representing 32 random bytes.
