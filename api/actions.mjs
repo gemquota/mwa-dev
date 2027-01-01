@@ -1943,7 +1943,7 @@ export default async function handler(req, res) {
       res.status(200).json({
         data: {
           setupRequired: auth == null,
-          authenticated: validSession(requestSession(req)),
+          authenticated: await validSession(requestSession(req)),
           agentConfigured: agentConfigured(),
         },
       });
