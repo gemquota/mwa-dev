@@ -1881,7 +1881,9 @@ async function acquireMutationLock() {
 async function withMutationLock(work) {
   const owner = await acquireMutationLock();
   try {
-    await recoverPendingJournal();
+    if (await lockCommand(["GET", JOURNAL_PENDING_KEY])) {
+      await recoverPendingJournal();
+    }
     return await work();
   } finally {
     try {
