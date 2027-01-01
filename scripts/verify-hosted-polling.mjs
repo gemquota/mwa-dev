@@ -185,6 +185,14 @@ r = await act("__setup", { code: process.env.MWA_SETUP_CODE, password: setupPass
 check("setup claims hub", r.statusCode === 200 && typeof r.body.data.token === "string");
 const session = { authorization: `Bearer ${r.body.data.token}` };
 
+// The successful setup above consumed the first attempt. Seven invalid
+// attempts reach the per-IP threshold; the next request must be 429.
+for (let i = 0; i < 7; i++) {
+  await act("__setup", { code: "wrong-code", password: hex(12) });
+}
+r = await act("__setup", { code: "wrong-code", password: hex(12) });
+check("setup attempts are rate-limited with HTTP 429", r.statusCode === 429);
+
 r = await act("__auth_status", {}, session);
 check("new session validates against active epoch", r.body.data.authenticated === true);
 r = await act("__logout", {}, session);
