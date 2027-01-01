@@ -164,7 +164,8 @@ check("unauthenticated getState is 401", r.statusCode === 401);
 r = await act("__agent_check");
 check("unauthenticated agent check is 401", r.statusCode === 401);
 
-r = await act("__setup", { code: process.env.MWA_SETUP_CODE, password: hex(12) });
+const setupPassword = hex(12);
+r = await act("__setup", { code: process.env.MWA_SETUP_CODE, password: setupPassword });
 check("setup claims hub", r.statusCode === 200 && typeof r.body.data.token === "string");
 const session = { authorization: `Bearer ${r.body.data.token}` };
 
@@ -174,7 +175,7 @@ r = await act("__logout", {}, session);
 check("logout revokes the server-side session", r.statusCode === 200 && r.body.data.sessionRevoked === true);
 r = await act("__auth_status", {}, session);
 check("revoked bearer token is no longer authenticated", r.body.data.authenticated === false);
-r = await act("__login", { password: "test-password" });
+r = await act("__login", { password: setupPassword });
 check("fresh login after logout succeeds", r.statusCode === 200 && typeof r.body.data.token === "string");
 const activeSession = { authorization: `Bearer ${r.body.data.token}` };
 
