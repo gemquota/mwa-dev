@@ -60,7 +60,7 @@ Run:
 node scripts/verify-hosted-polling.mjs
 ```
 
-CI evidence: [Hosted integrity run #45](https://github.com/gemquota/mwa-dev/actions/runs/53062442057) passed on the current implementation commit. The test uses mocked Blob and Redis services. It is a deterministic regression
+CI evidence: [Hosted integrity run #49](https://github.com/gemquota/mwa-dev/actions/runs/53062564764) passed on the current implementation commit. The test uses mocked Blob and Redis services. It is a deterministic regression
 test, not evidence of a live Upstash/Vercel deployment or a real network
 concurrency/soak test.
 
@@ -112,8 +112,9 @@ Restore writes a durable multi-document journal and rotates the session epoch,
 so previously issued user sessions are revoked. Restore requires explicit
 `--confirm`.
 
-Required local environment: `BLOB_READ_WRITE_TOKEN`, `BLOB_STORE_ID`,
-`MWA_LOCK_REST_URL`, `MWA_LOCK_REST_TOKEN`, and `MWA_BACKUP_KEY`.
+Required local environment: `BLOB_READ_WRITE_TOKEN`, `MWA_LOCK_REST_URL`,
+`MWA_LOCK_REST_TOKEN`, and `MWA_BACKUP_KEY`. Set `BLOB_STORE_ID` when the
+store ID cannot be inferred from the Blob token.
 
 ```sh
 node scripts/hosted-backup.mjs backup ./mwa-hosted-backup.json.enc
