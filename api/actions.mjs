@@ -1820,6 +1820,10 @@ async function recoverPendingJournal() {
   ) {
     throw new HostedServiceError("Pending hosted operation journal is malformed; writes are paused for manual recovery.", 503);
   }
+  const restoredAuth = journal.changes[AUTH_PATH];
+  if (restoredAuth && typeof restoredAuth.sessionVersion === "string") {
+    await lockCommand(["SET", SESSION_VERSION_KEY, restoredAuth.sessionVersion]);
+  }
   await applyJournalChanges(journal.changes);
   await blobDelete(JOURNAL_PATH);
   await lockCommand(["DEL", JOURNAL_PENDING_KEY]);
