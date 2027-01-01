@@ -1,1 +1,18 @@
-{"$schema":"https://openapi.vercel.sh/vercel.json","buildCommand":"echo 'no build: docs/ is the prebuilt client, api/actions.mjs is the private hosted server'","framework":null,"installCommand":"echo 'no install: static docs/ client + dependency-free api/actions.mjs'","outputDirectory":"docs","rewrites":[{"destination":"/api/actions","source":"/actions"}]}
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "echo 'no build: docs/ is the prebuilt client, api/actions.mjs is the private hosted server'",
+  "framework": null,
+  "installCommand": "echo 'no install: static docs/ client + dependency-free api/actions.mjs'",
+  "outputDirectory": "docs",
+  "rewrites": [
+    {
+      "destination": "/api/actions",
+      "source": "/actions"
+    }
+  ],
+  "functions": {
+    "api/actions.mjs": {
+      "maxDuration": 60
+    }
+  }
+}
