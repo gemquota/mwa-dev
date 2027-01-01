@@ -2061,7 +2061,7 @@ export default async function handler(req, res) {
       : await withMutationLock(() => handle(action, args));
     res.status(200).json({ data, changedData: !USER_READ_ACTIONS.has(action) });
   } catch (e) {
-    const statusCode = Number(e?.statusCode) || 400;
+    const statusCode = Number(e?.statusCode) || 500;
     if (statusCode === 503) res.setHeader("Retry-After", "2");
     if (statusCode === 429) res.setHeader("Retry-After", String(Math.max(1, Number(e?.retryAfter) || 60)));
     res.status(statusCode).json({ error: e instanceof Error ? e.message : String(e) });
