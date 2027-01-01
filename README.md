@@ -101,9 +101,13 @@ concurrent Vercel function instances cannot independently read and overwrite
 the same Blob snapshots. Configure `MWA_LOCK_REST_URL` and
 `MWA_LOCK_REST_TOKEN` in the Vercel project before enabling writes. Without
 the lock service, mutations return HTTP 503 and fail closed; read-only
-actions remain available. The lock serializes cooperating writers but does
-not make the separate Blob document writes atomic. Crash recovery and a
-transactional database remain open work. See
+actions remain available. The shared Redis service also backs per-IP
+login/setup throttling and server-side session revocation (logout revokes one
+token; auth reset rotates the session epoch). CORS is restricted to the
+production Pages/Vercel origins and explicit local development origins. The
+lock serializes cooperating writers but does not make the separate Blob
+document writes atomic. Crash recovery and a transactional database remain
+open work. See
 [`review-batch/HOSTED-STORAGE-INTEGRITY.md`](review-batch/HOSTED-STORAGE-INTEGRITY.md).
 
 ## Gang wired into the hosted hub
