@@ -97,3 +97,30 @@ storage migration.
 - Inject failures between each Blob document write and prove recovery.
 - Verify the lock's expiry and contention behaviour under realistic load.
 - Complete the separate authentication, backup/restore and release gates.
+
+
+## Encrypted backup and restore
+
+`scripts/hosted-backup.mjs` creates and restores a full snapshot of the hub,
+messages, agent task queue and authentication record. It uses AES-256-GCM
+with a 32-byte key supplied as `MWA_BACKUP_KEY` (64 hex characters), and
+writes backup files with owner-only permissions. The key is never stored in
+the archive or printed.
+
+The CLI uses the same Redis mutation lock and journal path as the hosted API.
+Restore writes a durable multi-document journal and rotates the session epoch,
+so previously issued user sessions are revoked. Restore requires explicit
+`--confirm`.
+
+Required local environment: `BLOB_READ_WRITE_TOKEN`, `BLOB_STORE_ID`,
+`MWA_LOCK_REST_URL`, `MWA_LOCK_REST_TOKEN`, and `MWA_BACKUP_KEY`.
+
+```sh
+node scripts/hosted-backup.mjs backup ./mwa-hosted-backup.json.enc
+node scripts/hosted-backup.mjs restore ./mwa-hosted-backup.json.enc --confirm
+```
+
+CI checks the CLI syntax, AES-GCM round-trip, tamper rejection, wrong-key
+rejection and backup schema validation. These are local cryptographic tests;
+a live backup and restore rehearsal against the private Vercel Blob store is
+still required.
