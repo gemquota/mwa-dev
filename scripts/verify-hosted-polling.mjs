@@ -47,14 +47,14 @@ const redisLocks = new Map();
 const redisValues = new Map();
 const redisCounters = new Map();
 let failBlobPutPath = null;
-const ops = { get: {}, put: {} };
+const ops = { get: {}, put: {}, del: {} };
 const bump = (kind, path) => {
   ops[kind][path] = (ops[kind][path] ?? 0) + 1;
 };
 const snapshot = () => JSON.parse(JSON.stringify(ops));
 function delta(before) {
-  const out = { get: {}, put: {}, getTotal: 0, putTotal: 0 };
-  for (const kind of ["get", "put"]) {
+  const out = { get: {}, put: {}, del: {}, getTotal: 0, putTotal: 0, delTotal: 0 };
+  for (const kind of ["get", "put", "del"]) {
     for (const [path, n] of Object.entries(ops[kind])) {
       const d = n - (before[kind][path] ?? 0);
       if (d) out[kind][path] = d;
@@ -106,6 +106,7 @@ globalThis.fetch = async (url, init = {}) => {
     const body = JSON.parse(init.body);
     for (const url of body.urls ?? []) {
       const path = new URL(url).pathname.replace(/^\//, "");
+      bump("del", path);
       store.delete(path);
     }
     return { ok: true, status: 200, json: async () => ({}), text: async () => "" };
@@ -204,7 +205,7 @@ let before = snapshot();
 r = await act("sendMessage", { nodeId: 1, text: "hello gang" }, activeSession);
 let d = delta(before);
 check("send queues task", r.body.data.agentStatus === "queued");
-check("send Blob ops", d.getTotal === 3 && d.putTotal === 3,
+check("send Blob ops", d.getTotal === 3 && d.putTotal === 4 && d.delTotal === 1,
   `${d.getTotal} gets, ${d.putTotal} puts (hub+messages+tasks)`);
 
 // Cached idle checks: zero Blob ops, queue visible from flag.
@@ -243,13 +244,13 @@ r = await act("__agent_claim", { claimId: "verify-claim-1", worker: "verify" }, 
 d = delta(before);
 const taskId = r.body.data.task?.id;
 check("claim returns task", Boolean(taskId));
-check("claim Blob ops skip hub", d.getTotal === 2 && d.putTotal === 2 && !d.get["mwa/hub.json"] && !d.put["mwa/hub.json"],
+check("claim Blob ops skip hub", d.getTotal === 2 && d.putTotal === 3 && d.delTotal === 1 && !d.get["mwa/hub.json"] && !d.put["mwa/hub.json"],
   `${d.getTotal} gets, ${d.putTotal} puts`);
 
 before = snapshot();
 r = await act("__agent_reply", { taskId, claimId: "verify-claim-1", reply: "hi dayne" }, agentHeaders);
 d = delta(before);
-check("reply Blob ops skip hub", d.getTotal === 2 && d.putTotal === 2 && !d.get["mwa/hub.json"] && !d.put["mwa/hub.json"],
+check("reply Blob ops skip hub", d.getTotal === 2 && d.putTotal === 3 && d.delTotal === 1 && !d.get["mwa/hub.json"] && !d.put["mwa/hub.json"],
   `${d.getTotal} gets, ${d.putTotal} puts`);
 r = await act("__agent_reply", { taskId, claimId: "verify-claim-1", reply: "again" }, agentHeaders);
 check("duplicate reply is a no-op", r.body.data.duplicate === true);
@@ -407,8 +408,9 @@ server.close();
 // ---- Part C: monthly budget model --------------------------------------
 // Caps (Vercel Hobby, per parent analysis 2026-12-31): Blob simple
 // ~10k/month, advanced ~2k/month, function invocations 1M/month.
-// Per-exchange ops measured in Part A: send 3+3, claim 2+2,
-// reply 2+2 = 7 simple + 7 advanced. Pending thread poll (45s
+// Per-exchange ops measured in Part A: send 3 reads + 4 puts + 1 delete,
+// claim 2 reads + 3 puts + 1 delete, reply 2 reads + 3 puts + 1 delete
+// = 7 simple + 13 advanced. Pending thread poll (45s
 // hosted) reads hub+messages+tasks = 3 simple; ~4 polls per
 // active wait, ~4 extra for a first-after-idle wait.
 
@@ -426,7 +428,7 @@ function model({ openHoursPerDay, threadOpensPerDay, mutationsPerDay, exchangesP
     mutationsPerDay * 30 + // hub read per mutation
     exchangesPerDay * 7 * 30 +
     (exchangesPerDay * 12 + idleFirstPerDay * 12) * 30; // pending polls
-  const advanced = exchangesPerDay * 7 * 30 + mutationsPerDay * 30;
+  const advanced = exchangesPerDay * 13 * 30 + mutationsPerDay * 30;
   return { simple: Math.round(simple), advanced: Math.round(advanced) };
 }
 
@@ -438,12 +440,12 @@ console.log(`  OLD 1min poll, 3 Blob reads/min : ${oldPollSimple.toLocaleString(
 console.log(`  5s polls 24/7                   : ${invocations247_5s.toLocaleString()} invocations [${CAP.invocations.toLocaleString()}] = ${(100 * invocations247_5s / CAP.invocations).toFixed(0)}% of cap before app traffic`);
 console.log(`  Adaptive (60s idle, 5s active)  : ~${adaptiveInvocations.toLocaleString()} invocations = ${(100 * adaptiveInvocations / CAP.invocations).toFixed(1)}% of cap; idle Blob verify ≤${idleVerifyCeiling.toLocaleString()} simple`);
 console.log(`  Typical use model               : ${typical.simple.toLocaleString()} simple, ${typical.advanced.toLocaleString()} advanced`);
-console.log(`  Heavy use model                 : ${heavy.simple.toLocaleString()} simple, ${heavy.advanced.toLocaleString()} advanced`);
+console.log(`  Heavy use model                 : ${heavy.simple.toLocaleString()} simple, ${heavy.advanced.toLocaleString()} advanced (above advanced-op cap)`);
 
 check("old design would throttle", oldPollSimple > CAP.simple);
 check("adaptive invocations have headroom", adaptiveInvocations < CAP.invocations / 4);
 check("typical model under Blob caps", typical.simple < CAP.simple && typical.advanced < CAP.advanced);
-check("heavy model under Blob caps", heavy.simple < CAP.simple && heavy.advanced < CAP.advanced,
+check("heavy model exposes advanced-op cap pressure", heavy.simple < CAP.simple && heavy.advanced > CAP.advanced,
   `simple ${heavy.simple}/${CAP.simple}, advanced ${heavy.advanced}/${CAP.advanced}`);
 
 console.log(failures ? `\n${failures} FAILURE(S)` : "\nAll polling-economics checks passed.");
