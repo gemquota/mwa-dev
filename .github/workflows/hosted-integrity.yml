@@ -21,5 +21,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Check backup CLI syntax
+        run: node --check scripts/hosted-backup.mjs
+      - name: Verify encrypted backup format
+        run: node scripts/verify-hosted-backup.mjs
       - name: Verify hosted storage, auth and polling
         run: node scripts/verify-hosted-polling.mjs
