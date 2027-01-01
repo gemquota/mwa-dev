@@ -102,9 +102,21 @@ globalThis.fetch = async (url, init = {}) => {
     }
     return { ok: true, status: 200, json: async () => ({ result }), text: async () => "" };
   }
+  if (u.pathname === "/delete" && init.method === "POST") {
+    const body = JSON.parse(init.body);
+    for (const url of body.urls ?? []) {
+      const path = new URL(url).pathname.replace(/^\//, "");
+      store.delete(path);
+    }
+    return { ok: true, status: 200, json: async () => ({}), text: async () => "" };
+  }
   if ((init.method ?? "GET") === "PUT") {
     const path = u.searchParams.get("pathname");
     bump("put", path);
+    if (failBlobPutPath === path) {
+      failBlobPutPath = null;
+      return { ok: false, status: 503, json: async () => ({}), text: async () => "injected failure" };
+    }
     store.set(path, JSON.parse(init.body));
     return { ok: true, status: 200, json: async () => ({}), text: async () => "" };
   }
