@@ -46,6 +46,7 @@ const store = new Map();
 const redisLocks = new Map();
 const redisValues = new Map();
 const redisCounters = new Map();
+let failBlobPutPath = null;
 const ops = { get: {}, put: {} };
 const bump = (kind, path) => {
   ops[kind][path] = (ops[kind][path] ?? 0) + 1;
@@ -68,7 +69,9 @@ globalThis.fetch = async (url, init = {}) => {
   if (u.hostname === "redis.test") {
     const command = JSON.parse(init.body);
     let result = null;
-    if (command[0] === "SET") {
+    if (command[0] === "DEL") {
+      result = redisValues.delete(command[1]) ? 1 : 0;
+    } else if (command[0] === "SET") {
       const [, key, value, mode, expiryMode, ttl] = command;
       if (mode === "NX" && expiryMode === "PX") {
         const current = redisLocks.get(key);
@@ -254,6 +257,20 @@ before = snapshot();
 await act("getThread", { nodeId: 1 }, activeSession);
 d = delta(before);
 check("getThread with agent payload reads tasks doc", d.get["mwa/agent-tasks.json"] === 1);
+
+// Inject a crash-like failure after the journal and first target document
+// are durable. The next read must replay the journal before returning state.
+failBlobPutPath = "mwa/messages.json";
+r = await act("sendMessage", { nodeId: 1, text: "recover after partial write" }, activeSession);
+check("injected multi-document write fails visibly", r.statusCode === 500);
+r = await act("getState", {}, activeSession);
+const recoveredMessages = store.get("mwa/messages.json")?.[1] ?? [];
+const recoveredTasks = store.get("mwa/agent-tasks.json")?.tasks ?? [];
+check("next read recovers journaled message",
+  recoveredMessages.some((m) => m.body === "recover after partial write"));
+check("next read recovers matching agent task",
+  recoveredTasks.some((task) => task.text === "recover after partial write"));
+check("recovery clears durable journal", !store.has("mwa/operation-journal.json"));
 
 // Concurrent sends must serialize across the shared lock, not race
 // whole-document Blob snapshots and overwrite one another.
