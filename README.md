@@ -166,17 +166,16 @@ whether polls can run every 5s. Answers, measured by
   usually discovered within ~1 min, worst case ~15 min (recycle
   + reconciliation window); once talking, ~5s discovery. Agent
   run time is on top of both.
-- **Budget including app use** (30-day model; per-exchange ops
-  measured: send 3 reads+3 writes, claim 2+2, reply 2+2 — claim/
-  reply skip the hub doc; hosted client polls getState at 180s,
-  pending thread at 45s; getThread reads the tasks doc only when
-  the thread has agent payloads). Typical (app open 1h/day, 10
-  thread opens, 10 mutations, 3 exchanges/day): ~6,600 simple /
-  ~930 advanced. Heavy (2h, 20, 20, 5/day): ~9,750 simple /
-  ~1,650 advanced — under the ~10k/~2k caps, but simple-op
-  headroom is thin at heavy use; the next lever if that bites is
-  consolidating the three Blob docs or a paid tier, not faster
-  polling.
+- **Budget including app use** (30-day model; journaled
+  multi-document commits: send 3 reads + 4 puts + 1 delete,
+  claim 2 reads + 3 puts + 1 delete, reply 2 reads + 3 puts + 1
+  delete — 7 simple + 13 advanced operations per exchange; claim/
+  reply skip the hub doc. Typical (app open 1h/day, 10 thread
+  opens, 10 mutations, 3 exchanges/day): ~6,600 simple / ~1,470
+  advanced. Heavy (2h, 20, 20, 5/day): ~9,750 simple / ~2,550
+  advanced, above the ~2k advanced-op cap. Journal recovery is
+  deliberately durable rather than free; heavy use needs a higher
+  Blob tier or migration to a transactional database.
 
 Auth is split three ways: Dayne's password session reads/writes
 the hub but cannot reach the `__agent_*` actions; the agent token
