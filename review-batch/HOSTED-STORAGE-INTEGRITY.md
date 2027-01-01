@@ -70,15 +70,23 @@ This lock serializes application writers only when every writer uses this
 same hosted API and configured Redis database. Direct Blob writes or another
 service bypassing the lock remain unsafe.
 
-It also does **not** make multiple Blob writes atomic. A process can still
-fail after writing one document but before writing the next. A durable
-operation journal and reconciliation/recovery protocol, or migration to a
-transactional database, are still required to close that failure window.
+Multi-document commits now write a durable operation journal before applying
+the document snapshots. If a function fails between writes, the next hosted
+request that observes the pending marker takes the shared lock and replays
+the complete journal before returning. The journal is retained until all
+writes complete, so replay is repeatable after another interruption. This
+closes the ordinary partial-write recovery window for cooperating API clients,
+but does not provide a single atomic read snapshot while a commit is actively
+in progress. A direct Blob writer can still bypass the protocol.
 
 The lease is bounded and is not a formal fencing-token transaction. The
 configured function maximum is shorter than the lease, but this should still
 be independently load-tested against the deployed Vercel runtime and Redis
-service before production acceptance.
+service before production acceptance. Journal writes add Blob operations:
+the model is now 7 simple + 13 advanced operations per Gang exchange. The
+heavy-use scenario exceeds the approximate 2k/month advanced-operation Hobby
+cap (about 2,550/month), so heavy usage requires a higher tier or transactional
+storage migration.
 
 ## Acceptance still required
 
