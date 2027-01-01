@@ -110,6 +110,33 @@ document writes atomic. Crash recovery and a transactional database remain
 open work. See
 [`review-batch/HOSTED-STORAGE-INTEGRITY.md`](review-batch/HOSTED-STORAGE-INTEGRITY.md).
 
+## Encrypted hosted backup and restore
+
+Use `scripts/hosted-backup.mjs` for a lock-coordinated encrypted snapshot of
+the private hub, messages, agent tasks and authentication record. The archive
+uses AES-256-GCM and is written with owner-only file permissions.
+
+Set these environment variables locally (never commit them):
+
+- `BLOB_READ_WRITE_TOKEN` and `BLOB_STORE_ID` for the private Blob store.
+- `MWA_LOCK_REST_URL` and `MWA_LOCK_REST_TOKEN` for the same Upstash Redis
+  lock used by the hosted API.
+- `MWA_BACKUP_KEY`: 64 hex characters representing 32 random bytes.
+
+Commands:
+
+```sh
+node scripts/hosted-backup.mjs backup ./mwa-hosted-backup.json.enc
+node scripts/hosted-backup.mjs restore ./mwa-hosted-backup.json.enc --confirm
+```
+
+Restore is destructive and requires explicit `--confirm`. It rotates the
+session epoch, revoking all previous user sessions. Keep the backup key
+separately from the encrypted archive. The script coordinates with the same
+mutation lock and operation journal as the server; do not restore by manually
+overwriting Blob objects. Crypto/format tests do not replace a live restore
+rehearsal.
+
 ## Gang wired into the hosted hub
 
 Gang answers on the hosted hub through a durable agent-task queue
