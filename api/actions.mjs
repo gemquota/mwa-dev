@@ -2093,40 +2093,38 @@ export default async function handler(req, res) {
 
     if (action === "__login") {
       await enforceLoginRateLimit(req);
-      const auth = await blobGet(AUTH_PATH);
-      if (!auth) {
-        res.status(409).json({ error: "Hosted hub isn't claimed yet. Use the setup code first." });
-        return;
-      }
-      const password = String(args.password ?? "");
-      if (!safeEqual(hashPassword(password, auth.salt), auth.hash)) {
-        await sleep(600);
-        res.status(401).json({ error: "Wrong password." });
-        return;
-      }
-      let sessionVersion = auth.sessionVersion;
-      if (typeof sessionVersion !== "string" || !sessionVersion) {
-        sessionVersion = randomBytes(24).toString("hex");
-        await withMutationLock(async () => {
-          const latest = await blobGet(AUTH_PATH);
-          if (!latest) throw new HostedServiceError("Hosted authentication was reset. Set it up again.", 409);
-          if (typeof latest.sessionVersion === "string" && latest.sessionVersion) {
-            sessionVersion = latest.sessionVersion;
-          } else {
-            latest.sessionVersion = sessionVersion;
-            await blobPut(AUTH_PATH, latest);
-          }
-          await lockCommand(["SET", SESSION_VERSION_KEY, sessionVersion]);
-        });
-      } else {
+      // Serialize login with reset/setup so a login that read the old auth
+      // document cannot restore its session epoch after a concurrent reset.
+      const login = await withMutationLock(async () => {
+        const auth = await blobGet(AUTH_PATH);
+        if (!auth) return { notSetup: true };
+        const password = String(args.password ?? "");
+        if (!safeEqual(hashPassword(password, auth.salt), auth.hash)) {
+          return { wrongPassword: true };
+        }
+        let sessionVersion = auth.sessionVersion;
+        if (typeof sessionVersion !== "string" || !sessionVersion) {
+          sessionVersion = randomBytes(24).toString("hex");
+          auth.sessionVersion = sessionVersion;
+          await blobPut(AUTH_PATH, auth);
+        }
         const activeVersion = await lockCommand(["GET", SESSION_VERSION_KEY]);
         if (activeVersion !== sessionVersion) {
           await lockCommand(["SET", SESSION_VERSION_KEY, sessionVersion]);
         }
+        return { token: sessionToken(sessionVersion) };
+      });
+      if (login.notSetup) {
+        res.status(409).json({ error: "Hosted hub isn't claimed yet. Use the setup code first." });
+        return;
       }
-      const token = sessionToken(sessionVersion);
-      res.setHeader("Set-Cookie", sessionCookie(token));
-      res.status(200).json({ data: { ok: true, token } });
+      if (login.wrongPassword) {
+        await sleep(600);
+        res.status(401).json({ error: "Wrong password." });
+        return;
+      }
+      res.setHeader("Set-Cookie", sessionCookie(login.token));
+      res.status(200).json({ data: { ok: true, token: login.token } });
       return;
     }
 
