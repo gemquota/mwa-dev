@@ -44,6 +44,8 @@ process.env.MWA_LOCK_REST_TOKEN = hex(32);
 
 const store = new Map();
 const redisLocks = new Map();
+const redisValues = new Map();
+const redisCounters = new Map();
 const ops = { get: {}, put: {} };
 const bump = (kind, path) => {
   ops[kind][path] = (ops[kind][path] ?? 0) + 1;
@@ -67,18 +69,25 @@ globalThis.fetch = async (url, init = {}) => {
     const command = JSON.parse(init.body);
     let result = null;
     if (command[0] === "SET") {
-      const [, key, owner, nx, px, ttl] = command;
-      if (nx === "NX" && px === "PX" && !redisLocks.has(key)) {
-        redisLocks.set(key, { owner, expiresAt: Date.now() + Number(ttl) });
-        result = "OK";
-      } else {
+      const [, key, value, mode, expiryMode, ttl] = command;
+      if (mode === "NX" && expiryMode === "PX") {
         const current = redisLocks.get(key);
         if (current && current.expiresAt <= Date.now()) redisLocks.delete(key);
         if (!redisLocks.has(key)) {
-          redisLocks.set(key, { owner, expiresAt: Date.now() + Number(ttl) });
+          redisLocks.set(key, { owner: value, expiresAt: Date.now() + Number(ttl) });
           result = "OK";
         }
+      } else {
+        redisValues.set(key, value);
+        result = "OK";
       }
+    } else if (command[0] === "GET") {
+      result = redisValues.get(command[1]) ?? null;
+    } else if (command[0] === "EVAL" && String(command[1]).includes("redis.call('INCR'")) {
+      const key = command[4];
+      const count = (redisCounters.get(key) ?? 0) + 1;
+      redisCounters.set(key, count);
+      result = [count, 900000];
     } else if (command[0] === "EVAL") {
       const [, , , key, owner] = command;
       if (redisLocks.get(key)?.owner === owner) {
@@ -159,14 +168,24 @@ r = await act("__setup", { code: process.env.MWA_SETUP_CODE, password: hex(12) }
 check("setup claims hub", r.statusCode === 200 && typeof r.body.data.token === "string");
 const session = { authorization: `Bearer ${r.body.data.token}` };
 
-r = await act("__agent_check", {}, session);
+r = await act("__auth_status", {}, session);
+check("new session validates against active epoch", r.body.data.authenticated === true);
+r = await act("__logout", {}, session);
+check("logout revokes the server-side session", r.statusCode === 200 && r.body.data.sessionRevoked === true);
+r = await act("__auth_status", {}, session);
+check("revoked bearer token is no longer authenticated", r.body.data.authenticated === false);
+r = await act("__login", { password: "test-password" });
+check("fresh login after logout succeeds", r.statusCode === 200 && typeof r.body.data.token === "string");
+const activeSession = { authorization: `Bearer ${r.body.data.token}` };
+
+r = await act("__agent_check", {}, activeSession);
 check("user session cannot use agent check (401)", r.statusCode === 401);
 r = await act("getState", {}, { authorization: `Bearer ${process.env.MWA_AGENT_TOKEN}` });
 check("agent token is not a user login (401)", r.statusCode === 401);
 
 // Send queues a task; measure its Blob ops.
 let before = snapshot();
-r = await act("sendMessage", { nodeId: 1, text: "hello gang" }, session);
+r = await act("sendMessage", { nodeId: 1, text: "hello gang" }, activeSession);
 let d = delta(before);
 check("send queues task", r.body.data.agentStatus === "queued");
 check("send Blob ops", d.getTotal === 3 && d.putTotal === 3,
@@ -226,20 +245,20 @@ check("queue drained, cached check 0 ops", r.body.data.wake === 0 && d.getTotal 
 
 // getThread tasks read only when agent payloads exist.
 before = snapshot();
-await act("getThread", { nodeId: 2 }, session);
+await act("getThread", { nodeId: 2 }, activeSession);
 d = delta(before);
 check("getThread without agent payload skips tasks doc",
   !d.get["mwa/agent-tasks.json"] && d.getTotal === 2, JSON.stringify(d.get));
 before = snapshot();
-await act("getThread", { nodeId: 1 }, session);
+await act("getThread", { nodeId: 1 }, activeSession);
 d = delta(before);
 check("getThread with agent payload reads tasks doc", d.get["mwa/agent-tasks.json"] === 1);
 
 // Concurrent sends must serialize across the shared lock, not race
 // whole-document Blob snapshots and overwrite one another.
 const concurrent = await Promise.all([
-  act("sendMessage", { nodeId: 1, text: "parallel one" }, session),
-  act("sendMessage", { nodeId: 1, text: "parallel two" }, session),
+  act("sendMessage", { nodeId: 1, text: "parallel one" }, activeSession),
+  act("sendMessage", { nodeId: 1, text: "parallel two" }, activeSession),
 ]);
 const persistedMessages = store.get("mwa/messages.json")?.[1] ?? [];
 const persistedTasks = store.get("mwa/agent-tasks.json")?.tasks ?? [];
@@ -253,7 +272,7 @@ check("concurrent sends preserve both queued tasks",
 // Missing shared lock configuration must fail closed before a write.
 const lockUrl = process.env.MWA_LOCK_REST_URL;
 delete process.env.MWA_LOCK_REST_URL;
-r = await act("sendMessage", { nodeId: 1, text: "must not write" }, session);
+r = await act("sendMessage", { nodeId: 1, text: "must not write" }, activeSession);
 check("missing lock configuration returns 503", r.statusCode === 503);
 process.env.MWA_LOCK_REST_URL = lockUrl;
 
