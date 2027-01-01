@@ -152,6 +152,10 @@ async function recoverPendingJournal() {
   if (journal.version !== 1 || !journal.changes || typeof journal.changes !== "object" || Array.isArray(journal.changes)) {
     throw new Error("Pending operation journal is malformed. Refusing backup/restore.");
   }
+  const restoredAuth = journal.changes[AUTH_PATH];
+  if (restoredAuth && typeof restoredAuth.sessionVersion === "string") {
+    await redisCommand(["SET", SESSION_VERSION_KEY, restoredAuth.sessionVersion]);
+  }
   await applyChanges(journal.changes);
   await blobDelete(JOURNAL_PATH);
   await redisCommand(["DEL", JOURNAL_PENDING_KEY]);
@@ -188,6 +192,10 @@ async function commitRestore(changes) {
   };
   await redisCommand(["SET", JOURNAL_PENDING_KEY, journal.id]);
   await blobPut(JOURNAL_PATH, journal);
+  const restoredAuth = changes[AUTH_PATH];
+  if (restoredAuth && typeof restoredAuth.sessionVersion === "string") {
+    await redisCommand(["SET", SESSION_VERSION_KEY, restoredAuth.sessionVersion]);
+  }
   await applyChanges(changes);
   await blobDelete(JOURNAL_PATH);
   await redisCommand(["DEL", JOURNAL_PENDING_KEY]);
@@ -292,7 +300,6 @@ async function restoreBackup(backup) {
   const counts = validateBackup(backup);
   return withLock(async () => {
     const auth = { ...backup.auth, sessionVersion: randomBytes(24).toString("hex") };
-    await redisCommand(["SET", SESSION_VERSION_KEY, auth.sessionVersion]);
     await commitRestore({
       [HUB_PATH]: backup.hub,
       [MESSAGES_PATH]: backup.messages,
