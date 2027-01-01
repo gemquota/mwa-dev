@@ -151,6 +151,9 @@ function hashPassword(password, saltHex) {
 
 function sessionToken(sessionVersion) {
   const secret = process.env.MWA_SESSION_SECRET ?? "";
+  if (secret.length < 32) {
+    throw new HostedServiceError("MWA_SESSION_SECRET must contain at least 32 characters.", 503);
+  }
   const payload = Buffer.from(
     JSON.stringify({
       sub: "dayne",
@@ -165,7 +168,7 @@ function sessionToken(sessionVersion) {
 
 async function validSession(token) {
   const secret = process.env.MWA_SESSION_SECRET ?? "";
-  if (!secret || !token) return false;
+  if (secret.length < 32 || !token) return false;
   const [payload, sig] = String(token).split(".");
   if (!payload || !sig) return false;
   const expected = createHmac("sha256", secret).update(payload).digest("base64url");
@@ -1986,6 +1989,7 @@ export default async function handler(req, res) {
         if (existing) return { conflict: true };
         const salt = randomBytes(16).toString("hex");
         const sessionVersion = randomBytes(24).toString("hex");
+        const token = sessionToken(sessionVersion);
         await lockCommand(["SET", SESSION_VERSION_KEY, sessionVersion]);
         await blobPut(AUTH_PATH, {
           salt,
@@ -1993,7 +1997,7 @@ export default async function handler(req, res) {
           sessionVersion,
           createdAt: now(),
         });
-        return { token: sessionToken(sessionVersion) };
+        return { token };
       });
       if (setup.conflict) {
         res.status(409).json({ error: "Hosted hub is already claimed. Log in instead." });
