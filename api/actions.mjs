@@ -149,16 +149,21 @@ function hashPassword(password, saltHex) {
   return scryptSync(password, Buffer.from(saltHex, "hex"), 64).toString("hex");
 }
 
-function sessionToken() {
+function sessionToken(sessionVersion) {
   const secret = process.env.MWA_SESSION_SECRET ?? "";
   const payload = Buffer.from(
-    JSON.stringify({ sub: "dayne", exp: Date.now() + 30 * 24 * 3600 * 1000 }),
+    JSON.stringify({
+      sub: "dayne",
+      exp: Date.now() + 30 * 24 * 3600 * 1000,
+      jti: randomBytes(18).toString("base64url"),
+      sessionVersion,
+    }),
   ).toString("base64url");
   const sig = createHmac("sha256", secret).update(payload).digest("base64url");
   return `${payload}.${sig}`;
 }
 
-function validSession(token) {
+async function validSession(token) {
   const secret = process.env.MWA_SESSION_SECRET ?? "";
   if (!secret || !token) return false;
   const [payload, sig] = String(token).split(".");
@@ -167,7 +172,19 @@ function validSession(token) {
   if (!safeEqual(sig, expected)) return false;
   try {
     const body = JSON.parse(Buffer.from(payload, "base64url").toString());
-    return body.sub === "dayne" && body.exp > Date.now();
+    if (
+      body.sub !== "dayne" ||
+      !Number.isFinite(body.exp) ||
+      body.exp <= Date.now() ||
+      typeof body.jti !== "string" ||
+      typeof body.sessionVersion !== "string" ||
+      !body.sessionVersion
+    ) return false;
+    const [activeVersion, revoked] = await Promise.all([
+      lockCommand(["GET", SESSION_VERSION_KEY]),
+      lockCommand(["GET", SESSION_REVOKED_PREFIX + body.jti]),
+    ]);
+    return activeVersion === body.sessionVersion && !revoked;
   } catch {
     return false;
   }
@@ -1674,6 +1691,8 @@ async function handleAgent(action, args) {
 // transaction or recovery journal across partial multi-document writes.
 
 const MUTATION_LOCK_KEY = "mwa-dev:hosted:mutation-lock";
+const SESSION_VERSION_KEY = "mwa-dev:hosted:session-version";
+const SESSION_REVOKED_PREFIX = "mwa-dev:hosted:session-revoked:";
 const MUTATION_LOCK_TTL_MS = 90_000;
 const MUTATION_LOCK_WAIT_MS = 8_000;
 const MUTATION_LOCK_RETRY_MS = 125;
@@ -1684,6 +1703,38 @@ class HostedServiceError extends Error {
     super(message);
     this.name = "HostedServiceError";
     this.statusCode = statusCode;
+  }
+}
+
+async function enforceLoginRateLimit(req) {
+  const forwarded = String(req.headers["x-forwarded-for"] ?? "");
+  const ip = String(req.headers["x-real-ip"] ?? forwarded.split(",")[0] ?? "unknown").trim().slice(0, 128) || "unknown";
+  const key = "mwa-dev:hosted:login-rate:" + createHmac("sha256", process.env.MWA_SESSION_SECRET ?? "mwa-dev").update(ip).digest("hex");
+  const script = "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('PEXPIRE',KEYS[1],ARGV[1]) end; return {n,redis.call('PTTL',KEYS[1])}";
+  const result = await lockCommand(["EVAL", script, "1", key, "900000"]);
+  const count = Number(Array.isArray(result) ? result[0] : 0);
+  const ttl = Number(Array.isArray(result) ? result[1] : 0);
+  if (!Number.isFinite(count) || count > 8) {
+    const error = new HostedServiceError("Too many login attempts. Wait before trying again.", 429);
+    error.retryAfter = Math.max(1, Math.ceil((Number.isFinite(ttl) ? ttl : 60_000) / 1000));
+    throw error;
+  }
+}
+
+async function revokeSession(token) {
+  if (!token) return;
+  const [payload, signature] = String(token).split(".");
+  const secret = process.env.MWA_SESSION_SECRET ?? "";
+  if (!payload || !signature || !secret) return;
+  const expected = createHmac("sha256", secret).update(payload).digest("base64url");
+  if (!safeEqual(signature, expected)) return;
+  try {
+    const body = JSON.parse(Buffer.from(payload, "base64url").toString());
+    if (typeof body.jti !== "string" || !Number.isFinite(body.exp)) return;
+    const ttl = Math.max(1, Math.ceil((body.exp - Date.now()) / 1000));
+    await lockCommand(["SET", SESSION_REVOKED_PREFIX + body.jti, "1", "EX", String(ttl)]);
+  } catch (error) {
+    if (error instanceof HostedServiceError) throw error;
   }
 }
 
@@ -1777,11 +1828,12 @@ const USER_READ_ACTIONS = new Set([
 
 // ---- HTTP ---------------------------------------------------------------
 
-const ALLOWED_ORIGINS = [
-  /^https:\/\/gemquota\.github\.io$/,
-  /^https:\/\/[a-z0-9-]+\.vercel\.app$/,
-  /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/,
-];
+const ALLOWED_ORIGINS = new Set([
+  "https://gemquota.github.io",
+  "https://mwa-dev.vercel.app",
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+]);
 
 function sessionCookie(token) {
   return `mwa_session=${encodeURIComponent(token)}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${30 * 24 * 3600}`;
@@ -1789,7 +1841,7 @@ function sessionCookie(token) {
 
 export default async function handler(req, res) {
   const origin = req.headers.origin ?? "";
-  if (ALLOWED_ORIGINS.some((re) => re.test(origin))) {
+  if (ALLOWED_ORIGINS.has(origin)) {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Access-Control-Allow-Credentials", "true");
     res.setHeader("Vary", "Origin");
@@ -1852,8 +1904,13 @@ export default async function handler(req, res) {
         return;
       }
       if (action === "__reset_auth") {
-        await withMutationLock(() => blobDelete(AUTH_PATH));
-        res.status(200).json({ data: { ok: true, reset: true } });
+        await withMutationLock(async () => {
+          // Rotate the shared epoch before deleting auth. Every previously
+          // issued session then fails validation, even if its HMAC is valid.
+          await lockCommand(["SET", SESSION_VERSION_KEY, randomBytes(24).toString("hex")]);
+          await blobDelete(AUTH_PATH);
+        });
+        res.status(200).json({ data: { ok: true, reset: true, sessionsRevoked: true } });
         return;
       }
       const { hub, messages } = args;
@@ -1927,12 +1984,15 @@ export default async function handler(req, res) {
         const existing = await blobGet(AUTH_PATH);
         if (existing) return { conflict: true };
         const salt = randomBytes(16).toString("hex");
+        const sessionVersion = randomBytes(24).toString("hex");
+        await lockCommand(["SET", SESSION_VERSION_KEY, sessionVersion]);
         await blobPut(AUTH_PATH, {
           salt,
           hash: hashPassword(password, salt),
+          sessionVersion,
           createdAt: now(),
         });
-        return { token: sessionToken() };
+        return { token: sessionToken(sessionVersion) };
       });
       if (setup.conflict) {
         res.status(409).json({ error: "Hosted hub is already claimed. Log in instead." });
@@ -1949,26 +2009,49 @@ export default async function handler(req, res) {
         res.status(409).json({ error: "Hosted hub isn't claimed yet. Use the setup code first." });
         return;
       }
+      await enforceLoginRateLimit(req);
       const password = String(args.password ?? "");
       if (!safeEqual(hashPassword(password, auth.salt), auth.hash)) {
         await sleep(600);
         res.status(401).json({ error: "Wrong password." });
         return;
       }
-      const token = sessionToken();
+      let sessionVersion = auth.sessionVersion;
+      if (typeof sessionVersion !== "string" || !sessionVersion) {
+        sessionVersion = randomBytes(24).toString("hex");
+        await withMutationLock(async () => {
+          const latest = await blobGet(AUTH_PATH);
+          if (!latest) throw new HostedServiceError("Hosted authentication was reset. Set it up again.", 409);
+          if (typeof latest.sessionVersion === "string" && latest.sessionVersion) {
+            sessionVersion = latest.sessionVersion;
+          } else {
+            latest.sessionVersion = sessionVersion;
+            await blobPut(AUTH_PATH, latest);
+          }
+          await lockCommand(["SET", SESSION_VERSION_KEY, sessionVersion]);
+        });
+      } else {
+        const activeVersion = await lockCommand(["GET", SESSION_VERSION_KEY]);
+        if (activeVersion !== sessionVersion) {
+          await lockCommand(["SET", SESSION_VERSION_KEY, sessionVersion]);
+        }
+      }
+      const token = sessionToken(sessionVersion);
       res.setHeader("Set-Cookie", sessionCookie(token));
       res.status(200).json({ data: { ok: true, token } });
       return;
     }
 
     if (action === "__logout") {
+      const token = requestSession(req);
+      await revokeSession(token);
       res.setHeader("Set-Cookie", "mwa_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0");
-      res.status(200).json({ data: { ok: true } });
+      res.status(200).json({ data: { ok: true, sessionRevoked: true } });
       return;
     }
 
     // Everything else is Dayne's real data: session required.
-    if (!validSession(requestSession(req))) {
+    if (!(await validSession(requestSession(req)))) {
       res.status(401).json({ error: "Login required. This is Dayne's private hosted hub." });
       return;
     }
@@ -1979,6 +2062,7 @@ export default async function handler(req, res) {
   } catch (e) {
     const statusCode = Number(e?.statusCode) || 400;
     if (statusCode === 503) res.setHeader("Retry-After", "2");
+    if (statusCode === 429) res.setHeader("Retry-After", String(Math.max(1, Number(e?.retryAfter) || 60)));
     res.status(statusCode).json({ error: e instanceof Error ? e.message : String(e) });
   }
 }
