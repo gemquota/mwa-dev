@@ -84,7 +84,7 @@ globalThis.fetch = async (url, init = {}) => {
     } else if (command[0] === "GET") {
       result = redisValues.get(command[1]) ?? null;
     } else if (command[0] === "EVAL" && String(command[1]).includes("redis.call('INCR'")) {
-      const key = command[4];
+      const key = command[3];
       const count = (redisCounters.get(key) ?? 0) + 1;
       redisCounters.set(key, count);
       result = [count, 900000];
