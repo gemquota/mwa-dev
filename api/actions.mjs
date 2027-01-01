@@ -125,7 +125,7 @@ async function blobDelete(pathname) {
   const token = blobToken();
   const storeId = blobStoreId();
   const url = `https://${storeId}.private.blob.vercel-storage.com/${pathname}`;
-  await fetch(`${BLOB_API}/delete`, {
+  const res = await fetch(`${BLOB_API}/delete`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
@@ -134,6 +134,10 @@ async function blobDelete(pathname) {
     },
     body: JSON.stringify({ urls: [url] }),
   });
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => "")).slice(0, 300);
+    throw new Error(`Hosted storage delete failed (${res.status}): ${detail}`);
+  }
 }
 
 // ---- Auth ------------------------------------------------------------
@@ -1422,12 +1426,14 @@ async function handle(action, args) {
   // Tasks first: a queued task with a missing placeholder still
   // gets its reply appended by the agent path, while a placeholder
   // with no task would strand the UI in "working" forever.
-  if (dirtyTasks && tasksDoc) await blobPut(AGENT_TASKS_PATH, tasksDoc);
-  if (dirtyMessages && messages) await blobPut(MESSAGES_PATH, messages);
+  const changes = {};
+  if (dirtyTasks && tasksDoc) changes[AGENT_TASKS_PATH] = tasksDoc;
+  if (dirtyMessages && messages) changes[MESSAGES_PATH] = messages;
   if (dirtyHub) {
     hub.updatedAt = now();
-    await blobPut(HUB_PATH, hub);
+    changes[HUB_PATH] = hub;
   }
+  await commitDocuments(changes);
   return result;
 }
 
@@ -1494,12 +1500,13 @@ async function handleAgent(action, args) {
   const persist = async () => {
     pruneTasks(doc);
     noteAgentTasks(doc);
-    await blobPut(AGENT_TASKS_PATH, doc);
-    if (all) await blobPut(MESSAGES_PATH, all);
+    const changes = { [AGENT_TASKS_PATH]: doc };
+    if (all) changes[MESSAGES_PATH] = all;
     if (hub) {
       hub.updatedAt = now();
-      await blobPut(HUB_PATH, hub);
+      changes[HUB_PATH] = hub;
     }
+    await commitDocuments(changes);
   };
 
   if (action === "__agent_claim") {
@@ -1696,6 +1703,9 @@ async function handleAgent(action, args) {
 const MUTATION_LOCK_KEY = "mwa-dev:hosted:mutation-lock";
 const SESSION_VERSION_KEY = "mwa-dev:hosted:session-version";
 const SESSION_REVOKED_PREFIX = "mwa-dev:hosted:session-revoked:";
+const JOURNAL_PENDING_KEY = "mwa-dev:hosted:journal-pending";
+const JOURNAL_PATH = "mwa/operation-journal.json";
+const JOURNAL_ALLOWED_PATHS = new Set([HUB_PATH, MESSAGES_PATH, AGENT_TASKS_PATH]);
 const MUTATION_LOCK_TTL_MS = 90_000;
 const MUTATION_LOCK_WAIT_MS = 8_000;
 const MUTATION_LOCK_RETRY_MS = 125;
@@ -1783,6 +1793,73 @@ async function lockCommand(command) {
   return payload?.result;
 }
 
+
+async function applyJournalChanges(changes) {
+  for (const [pathname, value] of Object.entries(changes)) {
+    if (!JOURNAL_ALLOWED_PATHS.has(pathname)) {
+      throw new HostedServiceError("Pending operation journal contains an unsupported document path.", 503);
+    }
+    if (value === null) await blobDelete(pathname);
+    else await blobPut(pathname, value);
+  }
+}
+
+async function recoverPendingJournal() {
+  const journal = await blobGet(JOURNAL_PATH);
+  if (!journal) {
+    await lockCommand(["DEL", JOURNAL_PENDING_KEY]);
+    return false;
+  }
+  if (
+    journal.version !== 1 ||
+    !journal.changes ||
+    typeof journal.changes !== "object" ||
+    Array.isArray(journal.changes) ||
+    Object.keys(journal.changes).length < 2
+  ) {
+    throw new HostedServiceError("Pending hosted operation journal is malformed; writes are paused for manual recovery.", 503);
+  }
+  await applyJournalChanges(journal.changes);
+  await blobDelete(JOURNAL_PATH);
+  await lockCommand(["DEL", JOURNAL_PENDING_KEY]);
+  return true;
+}
+
+async function commitDocuments(changes) {
+  const entries = Object.entries(changes).filter(([, value]) => value !== undefined);
+  if (!entries.length) return;
+  if (entries.length === 1) {
+    const [pathname, value] = entries[0];
+    if (value === null) await blobDelete(pathname);
+    else await blobPut(pathname, value);
+    return;
+  }
+  for (const [pathname] of entries) {
+    if (!JOURNAL_ALLOWED_PATHS.has(pathname)) {
+      throw new HostedServiceError("Hosted multi-document commit contains an unsupported path.", 503);
+    }
+  }
+  const journal = {
+    version: 1,
+    id: randomBytes(12).toString("hex"),
+    createdAt: now(),
+    changes: Object.fromEntries(entries),
+  };
+  // Set the Redis marker first. If the function dies before writing the
+  // journal, recovery sees no journal and clears the harmless marker.
+  await lockCommand(["SET", JOURNAL_PENDING_KEY, journal.id]);
+  await blobPut(JOURNAL_PATH, journal);
+  await applyJournalChanges(journal.changes);
+  await blobDelete(JOURNAL_PATH);
+  await lockCommand(["DEL", JOURNAL_PENDING_KEY]);
+}
+
+async function recoverIfPending() {
+  if (await lockCommand(["GET", JOURNAL_PENDING_KEY])) {
+    await withMutationLock(async () => null);
+  }
+}
+
 async function acquireMutationLock() {
   const owner = randomBytes(24).toString("hex");
   const deadline = Date.now() + MUTATION_LOCK_WAIT_MS;
@@ -1804,6 +1881,7 @@ async function acquireMutationLock() {
 async function withMutationLock(work) {
   const owner = await acquireMutationLock();
   try {
+    await recoverPendingJournal();
     return await work();
   } finally {
     try {
@@ -1922,10 +2000,9 @@ export default async function handler(req, res) {
         return;
       }
       hub.importedAt = now();
-      await withMutationLock(async () => {
-        await blobPut(HUB_PATH, hub);
-        await blobPut(MESSAGES_PATH, messages ?? {});
-      });
+      await withMutationLock(() =>
+        commitDocuments({ [HUB_PATH]: hub, [MESSAGES_PATH]: messages ?? {} }),
+      );
       res.status(200).json({
         data: {
           ok: true,
@@ -1957,6 +2034,9 @@ export default async function handler(req, res) {
       if (!validAgentToken(req)) {
         res.status(401).json({ error: "Agent token required." });
         return;
+      }
+      if (await lockCommand(["GET", JOURNAL_PENDING_KEY])) {
+        await recoverIfPending();
       }
       const data = AGENT_READ_ACTIONS.has(action)
         ? await handleAgent(action, args)
@@ -2060,6 +2140,7 @@ export default async function handler(req, res) {
       res.status(401).json({ error: "Login required. This is Dayne's private hosted hub." });
       return;
     }
+    await recoverIfPending();
     const data = USER_READ_ACTIONS.has(action)
       ? await handle(action, args)
       : await withMutationLock(() => handle(action, args));
