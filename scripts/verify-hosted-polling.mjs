@@ -39,8 +39,11 @@ process.env.MWA_SETUP_CODE = hex(8).toUpperCase();
 process.env.MWA_AGENT_TOKEN = hex(32);
 process.env.MWA_IMPORT_TOKEN = hex(32);
 process.env.MWA_AGENT_CHECK_VERIFY_MS = "1200";
+process.env.MWA_LOCK_REST_URL = "https://redis.test";
+process.env.MWA_LOCK_REST_TOKEN = hex(32);
 
 const store = new Map();
+const redisLocks = new Map();
 const ops = { get: {}, put: {} };
 const bump = (kind, path) => {
   ops[kind][path] = (ops[kind][path] ?? 0) + 1;
@@ -60,6 +63,33 @@ function delta(before) {
 
 globalThis.fetch = async (url, init = {}) => {
   const u = new URL(String(url));
+  if (u.hostname === "redis.test") {
+    const command = JSON.parse(init.body);
+    let result = null;
+    if (command[0] === "SET") {
+      const [, key, owner, nx, px, ttl] = command;
+      if (nx === "NX" && px === "PX" && !redisLocks.has(key)) {
+        redisLocks.set(key, { owner, expiresAt: Date.now() + Number(ttl) });
+        result = "OK";
+      } else {
+        const current = redisLocks.get(key);
+        if (current && current.expiresAt <= Date.now()) redisLocks.delete(key);
+        if (!redisLocks.has(key)) {
+          redisLocks.set(key, { owner, expiresAt: Date.now() + Number(ttl) });
+          result = "OK";
+        }
+      }
+    } else if (command[0] === "EVAL") {
+      const [, , , key, owner] = command;
+      if (redisLocks.get(key)?.owner === owner) {
+        redisLocks.delete(key);
+        result = 1;
+      } else {
+        result = 0;
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({ result }), text: async () => "" };
+  }
   if ((init.method ?? "GET") === "PUT") {
     const path = u.searchParams.get("pathname");
     bump("put", path);
@@ -141,6 +171,28 @@ let d = delta(before);
 check("send queues task", r.body.data.agentStatus === "queued");
 check("send Blob ops", d.getTotal === 3 && d.putTotal === 3,
   `${d.getTotal} gets, ${d.putTotal} puts (hub+messages+tasks)`);
+
+// Concurrent sends must serialize across the shared lock, not race
+// whole-document Blob snapshots and overwrite one another.
+const concurrent = await Promise.all([
+  act("sendMessage", { nodeId: 1, text: "parallel one" }, session),
+  act("sendMessage", { nodeId: 1, text: "parallel two" }, session),
+]);
+const persistedMessages = store.get("mwa/messages.json")?.[1] ?? [];
+const persistedTasks = store.get("mwa/agent-tasks.json")?.tasks ?? [];
+check("concurrent sends both return success", concurrent.every((x) => x.statusCode === 200));
+check("concurrent sends preserve both messages",
+  persistedMessages.filter((m) => ["parallel one", "parallel two"].includes(m.body)).length === 2);
+check("concurrent sends preserve both queued tasks",
+  persistedTasks.filter((t) => ["parallel one", "parallel two"].includes(t.message)).length === 2,
+  `persisted tasks: ${persistedTasks.length}`);
+
+// Missing shared lock configuration must fail closed before a write.
+const lockUrl = process.env.MWA_LOCK_REST_URL;
+delete process.env.MWA_LOCK_REST_URL;
+r = await act("sendMessage", { nodeId: 1, text: "must not write" }, session);
+check("missing lock configuration returns 503", r.statusCode === 503);
+process.env.MWA_LOCK_REST_URL = lockUrl;
 
 // Cached idle checks: zero Blob ops, queue visible from flag.
 before = snapshot();
