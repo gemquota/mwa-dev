@@ -192,7 +192,8 @@ async function validSession(token) {
       lockCommand(["GET", SESSION_REVOKED_PREFIX + body.jti]),
     ]);
     return activeVersion === body.sessionVersion && !revoked;
-  } catch {
+  } catch (error) {
+    if (error instanceof HostedServiceError) throw error;
     return false;
   }
 }
