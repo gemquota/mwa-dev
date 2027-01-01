@@ -35,6 +35,11 @@ const ALLOWED_PATHS = new Set([
 ]);
 const LOCK_TTL_MS = 90_000;
 const LOCK_WAIT_MS = 8_000;
+const LOCK_RENEW_MS = 20_000;
+let activeLeaseLost = false;
+const assertLease = () => {
+  if (activeLeaseLost) throw new Error("Hosted backup/restore lost its shared mutation lock; journal recovery is required before retrying.");
+};
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const now = () => new Date().toISOString();
 
@@ -91,17 +96,21 @@ async function acquireLock() {
 }
 
 async function blobGet(pathname) {
+  assertLease();
   const { token, storeId } = storageConfig();
   const response = await fetch(
     `https://${storeId}.private.blob.vercel-storage.com/${pathname}?cache=0`,
-    { headers: { authorization: `Bearer ${token}` }, cache: "no-store" },
+    { headers: { authorization: `Bearer ${token}` }, cache: "no-store", signal: AbortSignal.timeout(10_000) },
   );
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`Blob read failed for ${pathname} (HTTP ${response.status}).`);
-  return response.json();
+  const value = await response.json();
+  assertLease();
+  return value;
 }
 
 async function blobPut(pathname, value) {
+  assertLease();
   const { token } = storageConfig();
   const response = await fetch(`${BLOB_API}/?pathname=${encodeURIComponent(pathname)}`, {
     method: "PUT",
@@ -115,12 +124,16 @@ async function blobPut(pathname, value) {
       "x-cache-control-max-age": "60",
     },
     body: JSON.stringify(value),
+    signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok) throw new Error(`Blob write failed for ${pathname} (HTTP ${response.status}).`);
-  return response.json();
+  const result = await response.json();
+  assertLease();
+  return result;
 }
 
 async function blobDelete(pathname) {
+  assertLease();
   const { token, storeId } = storageConfig();
   const url = `https://${storeId}.private.blob.vercel-storage.com/${pathname}`;
   const response = await fetch(`${BLOB_API}/delete`, {
@@ -131,8 +144,10 @@ async function blobDelete(pathname) {
       "content-type": "application/json",
     },
     body: JSON.stringify({ urls: [url] }),
+    signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok) throw new Error(`Blob delete failed for ${pathname} (HTTP ${response.status}).`);
+  assertLease();
 }
 
 async function applyChanges(changes) {
@@ -163,12 +178,39 @@ async function recoverPendingJournal() {
 
 async function withLock(work) {
   const owner = await acquireLock();
+  activeLeaseLost = false;
+  let renewing = false;
+  const renew = async () => {
+    if (renewing || activeLeaseLost) return;
+    renewing = true;
+    try {
+      const result = await redisCommand([
+        "EVAL",
+        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
+        "1",
+        LOCK_KEY,
+        owner,
+        String(LOCK_TTL_MS),
+      ]);
+      if (Number(result) !== 1) activeLeaseLost = true;
+    } catch {
+      activeLeaseLost = true;
+    } finally {
+      renewing = false;
+    }
+  };
+  const timer = setInterval(renew, LOCK_RENEW_MS);
+  timer.unref?.();
   try {
     if (await redisCommand(["GET", JOURNAL_PENDING_KEY])) {
       await recoverPendingJournal();
     }
-    return await work();
+    assertLease();
+    const result = await work();
+    assertLease();
+    return result;
   } finally {
+    clearInterval(timer);
     try {
       await redisCommand([
         "EVAL",
