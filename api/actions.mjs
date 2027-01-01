@@ -2138,15 +2138,31 @@ export default async function handler(req, res) {
       return;
     }
 
-    // Everything else is Dayne's real data: session required.
-    if (!(await validSession(requestSession(req)))) {
+    // Everything else is Dayne's real data: session required. Recheck
+    // the session epoch inside the mutation lock so an auth reset cannot
+    // race a request that validated just before revocation.
+    const token = requestSession(req);
+    if (!(await validSession(token))) {
       res.status(401).json({ error: "Login required. This is Dayne's private hosted hub." });
       return;
     }
     await recoverIfPending();
-    const data = USER_READ_ACTIONS.has(action)
-      ? await handle(action, args)
-      : await withMutationLock(() => handle(action, args));
+    let data;
+    if (USER_READ_ACTIONS.has(action)) {
+      data = await handle(action, args);
+      // If an auth reset raced a read, do not return the private snapshot.
+      if (!(await validSession(token))) {
+        res.status(401).json({ error: "Session was revoked during the request." });
+        return;
+      }
+    } else {
+      data = await withMutationLock(async () => {
+        if (!(await validSession(token))) {
+          throw new HostedServiceError("Session was revoked before the mutation began.", 401);
+        }
+        return handle(action, args);
+      });
+    }
     res.status(200).json({ data, changedData: !USER_READ_ACTIONS.has(action) });
   } catch (e) {
     const statusCode = Number(e?.statusCode) || 500;
