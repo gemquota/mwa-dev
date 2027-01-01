@@ -60,7 +60,7 @@ Run:
 node scripts/verify-hosted-polling.mjs
 ```
 
-CI evidence: [Hosted integrity run #25](https://github.com/gemquota/mwa-dev/actions/runs/53062219795) passed on the current implementation commit. The test uses mocked Blob and Redis services. It is a deterministic regression
+CI evidence: [Hosted integrity run #45](https://github.com/gemquota/mwa-dev/actions/runs/53062442057) passed on the current implementation commit. The test uses mocked Blob and Redis services. It is a deterministic regression
 test, not evidence of a live Upstash/Vercel deployment or a real network
 concurrency/soak test.
 
