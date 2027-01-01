@@ -1661,6 +1661,120 @@ async function handleAgent(action, args) {
   throw new Error(`Unknown agent action "${action}".`);
 }
 
+
+// ---- Cross-instance mutation serialization ----------------------------
+//
+// Blob is a document store, not a transactional database. All hosted
+// mutations therefore require a shared Upstash Redis lock. The lock is
+// acquired before reading mutable documents and held through every write.
+// If the lock service is absent/unavailable, mutations fail closed (503).
+// Read-only actions do not need Redis. The 90s lease exceeds the Vercel
+// function's configured 60s maximum; crashed invocations self-release by
+// expiry. This is a serialization guard, not a substitute for a database
+// transaction or recovery journal across partial multi-document writes.
+
+const MUTATION_LOCK_KEY = "mwa-dev:hosted:mutation-lock";
+const MUTATION_LOCK_TTL_MS = 90_000;
+const MUTATION_LOCK_WAIT_MS = 8_000;
+const MUTATION_LOCK_RETRY_MS = 125;
+const MUTATION_LOCK_RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+
+class HostedServiceError extends Error {
+  constructor(message, statusCode = 503) {
+    super(message);
+    this.name = "HostedServiceError";
+    this.statusCode = statusCode;
+  }
+}
+
+async function lockCommand(command) {
+  const endpoint = process.env.MWA_LOCK_REST_URL ?? "";
+  const token = process.env.MWA_LOCK_REST_TOKEN ?? "";
+  if (!endpoint || !token) {
+    throw new HostedServiceError(
+      "Hosted mutations are paused: configure MWA_LOCK_REST_URL and MWA_LOCK_REST_TOKEN for the shared mutation lock.",
+      503,
+    );
+  }
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    throw new HostedServiceError("Mutation-lock endpoint is invalid.", 503);
+  }
+  if (url.protocol !== "https:" && !(url.hostname === "localhost" || url.hostname === "127.0.0.1")) {
+    throw new HostedServiceError("Mutation-lock endpoint must use HTTPS.", 503);
+  }
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(command),
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    throw new HostedServiceError("Mutation-lock service is unavailable; no write was attempted.", 503);
+  }
+  if (!response.ok) {
+    throw new HostedServiceError(`Mutation-lock service returned HTTP ${response.status}; no write was attempted.`, 503);
+  }
+  const payload = await response.json();
+  if (payload?.error) {
+    throw new HostedServiceError("Mutation-lock service rejected the command; no write was attempted.", 503);
+  }
+  return payload?.result;
+}
+
+async function acquireMutationLock() {
+  const owner = randomBytes(24).toString("hex");
+  const deadline = Date.now() + MUTATION_LOCK_WAIT_MS;
+  while (Date.now() < deadline) {
+    const result = await lockCommand([
+      "SET",
+      MUTATION_LOCK_KEY,
+      owner,
+      "NX",
+      "PX",
+      String(MUTATION_LOCK_TTL_MS),
+    ]);
+    if (result === "OK") return owner;
+    await sleep(MUTATION_LOCK_RETRY_MS);
+  }
+  throw new HostedServiceError("Another hosted mutation is still running. Retry shortly.", 503);
+}
+
+async function withMutationLock(work) {
+  const owner = await acquireMutationLock();
+  try {
+    return await work();
+  } finally {
+    try {
+      await lockCommand(["EVAL", MUTATION_LOCK_RELEASE, "1", MUTATION_LOCK_KEY, owner]);
+    } catch (error) {
+      // Do not turn a committed mutation into an ambiguous client retry.
+      // The bounded lease expires automatically if release cannot reach Redis.
+      console.error("Hosted mutation lock release failed; lease will expire.", error instanceof Error ? error.message : "unknown");
+    }
+  }
+}
+
+const AGENT_READ_ACTIONS = new Set(["__agent_health", "__agent_check", "__agent_list"]);
+const USER_READ_ACTIONS = new Set([
+  "getState",
+  "getThread",
+  "listSpaces",
+  "getFiles",
+  "getFilePreview",
+  "getWorkQueue",
+  "getGithubSync",
+  "listConnectorOperations",
+  "integrationHealth",
+]);
+
 // ---- HTTP ---------------------------------------------------------------
 
 const ALLOWED_ORIGINS = [
@@ -1738,7 +1852,7 @@ export default async function handler(req, res) {
         return;
       }
       if (action === "__reset_auth") {
-        await blobDelete(AUTH_PATH);
+        await withMutationLock(() => blobDelete(AUTH_PATH));
         res.status(200).json({ data: { ok: true, reset: true } });
         return;
       }
@@ -1748,8 +1862,10 @@ export default async function handler(req, res) {
         return;
       }
       hub.importedAt = now();
-      await blobPut(HUB_PATH, hub);
-      await blobPut(MESSAGES_PATH, messages ?? {});
+      await withMutationLock(async () => {
+        await blobPut(HUB_PATH, hub);
+        await blobPut(MESSAGES_PATH, messages ?? {});
+      });
       res.status(200).json({
         data: {
           ok: true,
@@ -1782,7 +1898,9 @@ export default async function handler(req, res) {
         res.status(401).json({ error: "Agent token required." });
         return;
       }
-      const data = await handleAgent(action, args);
+      const data = AGENT_READ_ACTIONS.has(action)
+        ? await handleAgent(action, args)
+        : await withMutationLock(() => handleAgent(action, args));
       res.status(200).json({
         data,
         changedData:
@@ -1794,11 +1912,6 @@ export default async function handler(req, res) {
     }
 
     if (action === "__setup") {
-      const existing = await blobGet(AUTH_PATH);
-      if (existing) {
-        res.status(409).json({ error: "Hosted hub is already claimed. Log in instead." });
-        return;
-      }
       const code = process.env.MWA_SETUP_CODE ?? "";
       if (!code || !safeEqual(String(args.code ?? "").trim().toUpperCase(), code.toUpperCase())) {
         await sleep(600);
@@ -1810,15 +1923,23 @@ export default async function handler(req, res) {
         res.status(400).json({ error: "Choose a password of at least 10 characters." });
         return;
       }
-      const salt = randomBytes(16).toString("hex");
-      await blobPut(AUTH_PATH, {
-        salt,
-        hash: hashPassword(password, salt),
-        createdAt: now(),
+      const setup = await withMutationLock(async () => {
+        const existing = await blobGet(AUTH_PATH);
+        if (existing) return { conflict: true };
+        const salt = randomBytes(16).toString("hex");
+        await blobPut(AUTH_PATH, {
+          salt,
+          hash: hashPassword(password, salt),
+          createdAt: now(),
+        });
+        return { token: sessionToken() };
       });
-      const token = sessionToken();
-      res.setHeader("Set-Cookie", sessionCookie(token));
-      res.status(200).json({ data: { ok: true, token } });
+      if (setup.conflict) {
+        res.status(409).json({ error: "Hosted hub is already claimed. Log in instead." });
+        return;
+      }
+      res.setHeader("Set-Cookie", sessionCookie(setup.token));
+      res.status(200).json({ data: { ok: true, token: setup.token } });
       return;
     }
 
@@ -1851,9 +1972,13 @@ export default async function handler(req, res) {
       res.status(401).json({ error: "Login required. This is Dayne's private hosted hub." });
       return;
     }
-    const data = await handle(action, args);
-    res.status(200).json({ data, changedData: action !== "getState" });
+    const data = USER_READ_ACTIONS.has(action)
+      ? await handle(action, args)
+      : await withMutationLock(() => handle(action, args));
+    res.status(200).json({ data, changedData: !USER_READ_ACTIONS.has(action) });
   } catch (e) {
-    res.status(200).json({ error: e instanceof Error ? e.message : String(e) });
+    const statusCode = Number(e?.statusCode) || 400;
+    if (statusCode === 503) res.setHeader("Retry-After", "2");
+    res.status(statusCode).json({ error: e instanceof Error ? e.message : String(e) });
   }
 }
