@@ -1,0 +1,91 @@
+# Hosted storage integrity hardening
+
+## Scope
+
+This change adds a shared, cross-instance mutation lock around every hosted
+write path in `api/actions.mjs`:
+
+- authenticated user mutations;
+- Gang agent claim/reply/route/complete/fail operations;
+- private import and auth reset;
+- first-run account setup.
+
+Read-only user and agent actions do not acquire the lock.
+
+## Why this exists
+
+The hosted application stores mutable JSON documents in Vercel Blob. Blob
+provides durable object storage, but the current read-modify-write flow is
+not a transaction. Two serverless instances can otherwise read the same
+snapshot and overwrite each other's updates.
+
+The new lock uses Upstash Redis REST commands:
+
+1. Acquire a single shared key with `SET NX PX`.
+2. Read and mutate the Blob documents while holding the key.
+3. Release only if the stored owner token still matches, using a Lua
+   compare-and-delete operation.
+4. If Redis is missing, unreachable, misconfigured or contended beyond the
+   bounded wait, return HTTP 503 before the write path begins.
+
+The lease is 90 seconds. The Vercel function is configured with a 60-second
+maximum duration, leaving a bounded expiry window after a crashed invocation.
+The lock token is generated per request and is never returned to the client.
+
+## Required deployment configuration
+
+Create an Upstash Redis database and configure these Vercel environment
+variables for the hosted project, in every environment that accepts writes:
+
+- `MWA_LOCK_REST_URL`: the database REST URL, HTTPS.
+- `MWA_LOCK_REST_TOKEN`: the database REST token.
+
+Do not commit either value. After configuring them, redeploy the hosted
+function. Until then, hosted mutations intentionally fail closed with HTTP
+503. Read-only requests remain available.
+
+## Verification
+
+`scripts/verify-hosted-polling.mjs` now includes a mocked Redis REST service
+and checks:
+
+- two concurrent hosted sends both persist their messages and agent tasks;
+- missing lock configuration returns 503 before a write;
+- the existing auth separation and polling operation-count checks continue
+  to run.
+
+Run:
+
+```sh
+node scripts/verify-hosted-polling.mjs
+```
+
+The test uses mocked Blob and Redis services. It is a deterministic regression
+test, not evidence of a live Upstash/Vercel deployment or a real network
+concurrency/soak test.
+
+## Explicit limitations
+
+This lock serializes application writers only when every writer uses this
+same hosted API and configured Redis database. Direct Blob writes or another
+service bypassing the lock remain unsafe.
+
+It also does **not** make multiple Blob writes atomic. A process can still
+fail after writing one document but before writing the next. A durable
+operation journal and reconciliation/recovery protocol, or migration to a
+transactional database, are still required to close that failure window.
+
+The lease is bounded and is not a formal fencing-token transaction. The
+configured function maximum is shorter than the lease, but this should still
+be independently load-tested against the deployed Vercel runtime and Redis
+service before production acceptance.
+
+## Acceptance still required
+
+- Configure the two secrets in Vercel and redeploy.
+- Run the verification script in a clean checkout with the host SDK
+  dependency provisioned.
+- Exercise concurrent writes from multiple deployed function instances.
+- Inject failures between each Blob document write and prove recovery.
+- Verify the lock's expiry and contention behaviour under realistic load.
+- Complete the separate authentication, backup/restore and release gates.
