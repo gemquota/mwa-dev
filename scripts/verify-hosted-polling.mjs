@@ -277,6 +277,10 @@ r = await act("sendMessage", { nodeId: 1, text: "must not write" }, activeSessio
 check("missing lock configuration returns 503", r.statusCode === 503);
 process.env.MWA_LOCK_REST_URL = lockUrl;
 
+r = await act("__reset_auth", {}, importHeaders);
+check("private auth reset succeeds", r.statusCode === 200 && r.body.data.sessionsRevoked === true);
+r = await act("__auth_status", {}, activeSession);
+check("auth reset invalidates every previous session", r.body.data.setupRequired === true && r.body.data.authenticated === false);
 
 // ---- Part B: CLI adaptive cadence -------------------------------------
 
