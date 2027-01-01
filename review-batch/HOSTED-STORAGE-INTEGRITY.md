@@ -10,7 +10,7 @@ write path in `api/actions.mjs`:
 - private import and auth reset;
 - first-run account setup.
 
-Read-only user and agent actions do not acquire the lock.
+Read-only user and agent actions do not acquire the mutation lock, but authenticated sessions are checked against the shared Redis session epoch and revocation list.
 
 ## Why this exists
 
@@ -19,7 +19,7 @@ provides durable object storage, but the current read-modify-write flow is
 not a transaction. Two serverless instances can otherwise read the same
 snapshot and overwrite each other's updates.
 
-The new lock uses Upstash Redis REST commands:
+The shared Upstash Redis service also provides login/setup rate limits and session revocation. Session tokens carry a unique ID and epoch; logout revokes an individual token, while private auth reset rotates the epoch and invalidates all existing sessions. Login and setup attempts are rate-limited per source IP. CORS is restricted to the GitHub Pages origin, the production Vercel origin and explicit local development origins.\n\nThe new lock uses Upstash Redis REST commands:
 
 1. Acquire a single shared key with `SET NX PX`.
 2. Read and mutate the Blob documents while holding the key.
@@ -82,7 +82,7 @@ service before production acceptance.
 
 ## Acceptance still required
 
-- Configure the two secrets in Vercel and redeploy.
+- Configure the two secrets in Vercel and redeploy.\n- Confirm the deployed production and Pages origins match the exact CORS allowlist.\n- Verify rate limits from multiple real client IPs and confirm logout invalidates copied bearer tokens.
 - Run the verification script in a clean checkout with the host SDK
   dependency provisioned.
 - Exercise concurrent writes from multiple deployed function instances.
