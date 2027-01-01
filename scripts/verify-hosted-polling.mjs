@@ -172,28 +172,6 @@ check("send queues task", r.body.data.agentStatus === "queued");
 check("send Blob ops", d.getTotal === 3 && d.putTotal === 3,
   `${d.getTotal} gets, ${d.putTotal} puts (hub+messages+tasks)`);
 
-// Concurrent sends must serialize across the shared lock, not race
-// whole-document Blob snapshots and overwrite one another.
-const concurrent = await Promise.all([
-  act("sendMessage", { nodeId: 1, text: "parallel one" }, session),
-  act("sendMessage", { nodeId: 1, text: "parallel two" }, session),
-]);
-const persistedMessages = store.get("mwa/messages.json")?.[1] ?? [];
-const persistedTasks = store.get("mwa/agent-tasks.json")?.tasks ?? [];
-check("concurrent sends both return success", concurrent.every((x) => x.statusCode === 200));
-check("concurrent sends preserve both messages",
-  persistedMessages.filter((m) => ["parallel one", "parallel two"].includes(m.body)).length === 2);
-check("concurrent sends preserve both queued tasks",
-  persistedTasks.filter((t) => ["parallel one", "parallel two"].includes(t.message)).length === 2,
-  `persisted tasks: ${persistedTasks.length}`);
-
-// Missing shared lock configuration must fail closed before a write.
-const lockUrl = process.env.MWA_LOCK_REST_URL;
-delete process.env.MWA_LOCK_REST_URL;
-r = await act("sendMessage", { nodeId: 1, text: "must not write" }, session);
-check("missing lock configuration returns 503", r.statusCode === 503);
-process.env.MWA_LOCK_REST_URL = lockUrl;
-
 // Cached idle checks: zero Blob ops, queue visible from flag.
 before = snapshot();
 const checkStart = performance.now();
@@ -256,6 +234,29 @@ before = snapshot();
 await act("getThread", { nodeId: 1 }, session);
 d = delta(before);
 check("getThread with agent payload reads tasks doc", d.get["mwa/agent-tasks.json"] === 1);
+
+// Concurrent sends must serialize across the shared lock, not race
+// whole-document Blob snapshots and overwrite one another.
+const concurrent = await Promise.all([
+  act("sendMessage", { nodeId: 1, text: "parallel one" }, session),
+  act("sendMessage", { nodeId: 1, text: "parallel two" }, session),
+]);
+const persistedMessages = store.get("mwa/messages.json")?.[1] ?? [];
+const persistedTasks = store.get("mwa/agent-tasks.json")?.tasks ?? [];
+check("concurrent sends both return success", concurrent.every((x) => x.statusCode === 200));
+check("concurrent sends preserve both messages",
+  persistedMessages.filter((m) => ["parallel one", "parallel two"].includes(m.body)).length === 2);
+check("concurrent sends preserve both queued tasks",
+  persistedTasks.filter((t) => ["parallel one", "parallel two"].includes(t.text)).length === 2,
+  `persisted tasks: ${persistedTasks.length}`);
+
+// Missing shared lock configuration must fail closed before a write.
+const lockUrl = process.env.MWA_LOCK_REST_URL;
+delete process.env.MWA_LOCK_REST_URL;
+r = await act("sendMessage", { nodeId: 1, text: "must not write" }, session);
+check("missing lock configuration returns 503", r.statusCode === 503);
+process.env.MWA_LOCK_REST_URL = lockUrl;
+
 
 // ---- Part B: CLI adaptive cadence -------------------------------------
 
