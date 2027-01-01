@@ -1706,10 +1706,10 @@ class HostedServiceError extends Error {
   }
 }
 
-async function enforceLoginRateLimit(req) {
+async function enforceLoginRateLimit(req, scope = "login") {
   const forwarded = String(req.headers["x-forwarded-for"] ?? "");
   const ip = String(req.headers["x-real-ip"] ?? forwarded.split(",")[0] ?? "unknown").trim().slice(0, 128) || "unknown";
-  const key = "mwa-dev:hosted:login-rate:" + createHmac("sha256", process.env.MWA_SESSION_SECRET ?? "mwa-dev").update(ip).digest("hex");
+  const key = "mwa-dev:hosted:login-rate:" + scope + ":" + createHmac("sha256", process.env.MWA_SESSION_SECRET ?? "mwa-dev").update(ip).digest("hex");
   const script = "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('PEXPIRE',KEYS[1],ARGV[1]) end; return {n,redis.call('PTTL',KEYS[1])}";
   const result = await lockCommand(["EVAL", script, "1", key, "900000"]);
   const count = Number(Array.isArray(result) ? result[0] : 0);
@@ -1969,6 +1969,7 @@ export default async function handler(req, res) {
     }
 
     if (action === "__setup") {
+      await enforceLoginRateLimit(req, "setup");
       const code = process.env.MWA_SETUP_CODE ?? "";
       if (!code || !safeEqual(String(args.code ?? "").trim().toUpperCase(), code.toUpperCase())) {
         await sleep(600);
