@@ -39,16 +39,22 @@ process.env.MWA_SETUP_CODE = hex(8).toUpperCase();
 process.env.MWA_AGENT_TOKEN = hex(32);
 process.env.MWA_IMPORT_TOKEN = hex(32);
 process.env.MWA_AGENT_CHECK_VERIFY_MS = "1200";
+process.env.MWA_LOCK_REST_URL = "https://redis.test";
+process.env.MWA_LOCK_REST_TOKEN = hex(32);
 
 const store = new Map();
-const ops = { get: {}, put: {} };
+const redisLocks = new Map();
+const redisValues = new Map();
+const redisCounters = new Map();
+let failBlobPutPath = null;
+const ops = { get: {}, put: {}, del: {} };
 const bump = (kind, path) => {
   ops[kind][path] = (ops[kind][path] ?? 0) + 1;
 };
 const snapshot = () => JSON.parse(JSON.stringify(ops));
 function delta(before) {
-  const out = { get: {}, put: {}, getTotal: 0, putTotal: 0 };
-  for (const kind of ["get", "put"]) {
+  const out = { get: {}, put: {}, del: {}, getTotal: 0, putTotal: 0, delTotal: 0 };
+  for (const kind of ["get", "put", "del"]) {
     for (const [path, n] of Object.entries(ops[kind])) {
       const d = n - (before[kind][path] ?? 0);
       if (d) out[kind][path] = d;
@@ -60,9 +66,58 @@ function delta(before) {
 
 globalThis.fetch = async (url, init = {}) => {
   const u = new URL(String(url));
+  if (u.hostname === "redis.test") {
+    const command = JSON.parse(init.body);
+    let result = null;
+    if (command[0] === "DEL") {
+      result = redisValues.delete(command[1]) ? 1 : 0;
+    } else if (command[0] === "SET") {
+      const [, key, value, mode, expiryMode, ttl] = command;
+      if (mode === "NX" && expiryMode === "PX") {
+        const current = redisLocks.get(key);
+        if (current && current.expiresAt <= Date.now()) redisLocks.delete(key);
+        if (!redisLocks.has(key)) {
+          redisLocks.set(key, { owner: value, expiresAt: Date.now() + Number(ttl) });
+          result = "OK";
+        }
+      } else {
+        redisValues.set(key, value);
+        result = "OK";
+      }
+    } else if (command[0] === "GET") {
+      result = redisValues.get(command[1]) ?? null;
+    } else if (command[0] === "EVAL" && String(command[1]).includes("redis.call('INCR'")) {
+      const key = command[3];
+      const count = (redisCounters.get(key) ?? 0) + 1;
+      redisCounters.set(key, count);
+      result = [count, 900000];
+    } else if (command[0] === "EVAL") {
+      const [, , , key, owner] = command;
+      if (redisLocks.get(key)?.owner === owner) {
+        redisLocks.delete(key);
+        result = 1;
+      } else {
+        result = 0;
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({ result }), text: async () => "" };
+  }
+  if (u.pathname === "/delete" && init.method === "POST") {
+    const body = JSON.parse(init.body);
+    for (const url of body.urls ?? []) {
+      const path = new URL(url).pathname.replace(/^\//, "");
+      bump("del", path);
+      store.delete(path);
+    }
+    return { ok: true, status: 200, json: async () => ({}), text: async () => "" };
+  }
   if ((init.method ?? "GET") === "PUT") {
     const path = u.searchParams.get("pathname");
     bump("put", path);
+    if (failBlobPutPath === path) {
+      failBlobPutPath = null;
+      return { ok: false, status: 503, json: async () => ({}), text: async () => "injected failure" };
+    }
     store.set(path, JSON.parse(init.body));
     return { ok: true, status: 200, json: async () => ({}), text: async () => "" };
   }
@@ -125,21 +180,40 @@ check("unauthenticated getState is 401", r.statusCode === 401);
 r = await act("__agent_check");
 check("unauthenticated agent check is 401", r.statusCode === 401);
 
-r = await act("__setup", { code: process.env.MWA_SETUP_CODE, password: hex(12) });
+const setupPassword = hex(12);
+r = await act("__setup", { code: process.env.MWA_SETUP_CODE, password: setupPassword });
 check("setup claims hub", r.statusCode === 200 && typeof r.body.data.token === "string");
 const session = { authorization: `Bearer ${r.body.data.token}` };
 
-r = await act("__agent_check", {}, session);
+// The successful setup above consumed the first attempt. Seven invalid
+// attempts reach the per-IP threshold; the next request must be 429.
+for (let i = 0; i < 7; i++) {
+  await act("__setup", { code: "wrong-code", password: hex(12) });
+}
+r = await act("__setup", { code: "wrong-code", password: hex(12) });
+check("setup attempts are rate-limited with HTTP 429", r.statusCode === 429);
+
+r = await act("__auth_status", {}, session);
+check("new session validates against active epoch", r.body.data.authenticated === true);
+r = await act("__logout", {}, session);
+check("logout revokes the server-side session", r.statusCode === 200 && r.body.data.sessionRevoked === true);
+r = await act("__auth_status", {}, session);
+check("revoked bearer token is no longer authenticated", r.body.data.authenticated === false);
+r = await act("__login", { password: setupPassword });
+check("fresh login after logout succeeds", r.statusCode === 200 && typeof r.body.data.token === "string");
+const activeSession = { authorization: `Bearer ${r.body.data.token}` };
+
+r = await act("__agent_check", {}, activeSession);
 check("user session cannot use agent check (401)", r.statusCode === 401);
 r = await act("getState", {}, { authorization: `Bearer ${process.env.MWA_AGENT_TOKEN}` });
 check("agent token is not a user login (401)", r.statusCode === 401);
 
 // Send queues a task; measure its Blob ops.
 let before = snapshot();
-r = await act("sendMessage", { nodeId: 1, text: "hello gang" }, session);
+r = await act("sendMessage", { nodeId: 1, text: "hello gang" }, activeSession);
 let d = delta(before);
 check("send queues task", r.body.data.agentStatus === "queued");
-check("send Blob ops", d.getTotal === 3 && d.putTotal === 3,
+check("send Blob ops", d.getTotal === 3 && d.putTotal === 4 && d.delTotal === 1,
   `${d.getTotal} gets, ${d.putTotal} puts (hub+messages+tasks)`);
 
 // Cached idle checks: zero Blob ops, queue visible from flag.
@@ -178,13 +252,13 @@ r = await act("__agent_claim", { claimId: "verify-claim-1", worker: "verify" }, 
 d = delta(before);
 const taskId = r.body.data.task?.id;
 check("claim returns task", Boolean(taskId));
-check("claim Blob ops skip hub", d.getTotal === 2 && d.putTotal === 2 && !d.get["mwa/hub.json"] && !d.put["mwa/hub.json"],
+check("claim Blob ops skip hub", d.getTotal === 2 && d.putTotal === 3 && d.delTotal === 1 && !d.get["mwa/hub.json"] && !d.put["mwa/hub.json"],
   `${d.getTotal} gets, ${d.putTotal} puts`);
 
 before = snapshot();
 r = await act("__agent_reply", { taskId, claimId: "verify-claim-1", reply: "hi dayne" }, agentHeaders);
 d = delta(before);
-check("reply Blob ops skip hub", d.getTotal === 2 && d.putTotal === 2 && !d.get["mwa/hub.json"] && !d.put["mwa/hub.json"],
+check("reply Blob ops skip hub", d.getTotal === 2 && d.putTotal === 3 && d.delTotal === 1 && !d.get["mwa/hub.json"] && !d.put["mwa/hub.json"],
   `${d.getTotal} gets, ${d.putTotal} puts`);
 r = await act("__agent_reply", { taskId, claimId: "verify-claim-1", reply: "again" }, agentHeaders);
 check("duplicate reply is a no-op", r.body.data.duplicate === true);
@@ -196,14 +270,55 @@ check("queue drained, cached check 0 ops", r.body.data.wake === 0 && d.getTotal 
 
 // getThread tasks read only when agent payloads exist.
 before = snapshot();
-await act("getThread", { nodeId: 2 }, session);
+await act("getThread", { nodeId: 2 }, activeSession);
 d = delta(before);
 check("getThread without agent payload skips tasks doc",
   !d.get["mwa/agent-tasks.json"] && d.getTotal === 2, JSON.stringify(d.get));
 before = snapshot();
-await act("getThread", { nodeId: 1 }, session);
+await act("getThread", { nodeId: 1 }, activeSession);
 d = delta(before);
 check("getThread with agent payload reads tasks doc", d.get["mwa/agent-tasks.json"] === 1);
+
+// Inject a crash-like failure after the journal and first target document
+// are durable. The next read must replay the journal before returning state.
+failBlobPutPath = "mwa/messages.json";
+r = await act("sendMessage", { nodeId: 1, text: "recover after partial write" }, activeSession);
+check("injected multi-document write fails visibly", r.statusCode === 500);
+r = await act("getState", {}, activeSession);
+const recoveredMessages = store.get("mwa/messages.json")?.[1] ?? [];
+const recoveredTasks = store.get("mwa/agent-tasks.json")?.tasks ?? [];
+check("next read recovers journaled message",
+  recoveredMessages.some((m) => m.body === "recover after partial write"));
+check("next read recovers matching agent task",
+  recoveredTasks.some((task) => task.text === "recover after partial write"));
+check("recovery clears durable journal", !store.has("mwa/operation-journal.json"));
+
+// Concurrent sends must serialize across the shared lock, not race
+// whole-document Blob snapshots and overwrite one another.
+const concurrent = await Promise.all([
+  act("sendMessage", { nodeId: 1, text: "parallel one" }, activeSession),
+  act("sendMessage", { nodeId: 1, text: "parallel two" }, activeSession),
+]);
+const persistedMessages = store.get("mwa/messages.json")?.[1] ?? [];
+const persistedTasks = store.get("mwa/agent-tasks.json")?.tasks ?? [];
+check("concurrent sends both return success", concurrent.every((x) => x.statusCode === 200));
+check("concurrent sends preserve both messages",
+  persistedMessages.filter((m) => ["parallel one", "parallel two"].includes(m.body)).length === 2);
+check("concurrent sends preserve both queued tasks",
+  persistedTasks.filter((t) => ["parallel one", "parallel two"].includes(t.text)).length === 2,
+  `persisted tasks: ${persistedTasks.length}`);
+
+// Missing shared lock configuration must fail closed before a write.
+const lockUrl = process.env.MWA_LOCK_REST_URL;
+delete process.env.MWA_LOCK_REST_URL;
+r = await act("sendMessage", { nodeId: 1, text: "must not write" }, activeSession);
+check("missing lock configuration returns 503", r.statusCode === 503);
+process.env.MWA_LOCK_REST_URL = lockUrl;
+
+r = await act("__reset_auth", {}, importHeaders);
+check("private auth reset succeeds", r.statusCode === 200 && r.body.data.sessionsRevoked === true);
+r = await act("__auth_status", {}, activeSession);
+check("auth reset invalidates every previous session", r.body.data.setupRequired === true && r.body.data.authenticated === false);
 
 // ---- Part B: CLI adaptive cadence -------------------------------------
 
@@ -301,8 +416,9 @@ server.close();
 // ---- Part C: monthly budget model --------------------------------------
 // Caps (Vercel Hobby, per parent analysis 2026-12-31): Blob simple
 // ~10k/month, advanced ~2k/month, function invocations 1M/month.
-// Per-exchange ops measured in Part A: send 3+3, claim 2+2,
-// reply 2+2 = 7 simple + 7 advanced. Pending thread poll (45s
+// Per-exchange ops measured in Part A: send 3 reads + 4 puts + 1 delete,
+// claim 2 reads + 3 puts + 1 delete, reply 2 reads + 3 puts + 1 delete
+// = 7 simple + 13 advanced. Pending thread poll (45s
 // hosted) reads hub+messages+tasks = 3 simple; ~4 polls per
 // active wait, ~4 extra for a first-after-idle wait.
 
@@ -320,7 +436,7 @@ function model({ openHoursPerDay, threadOpensPerDay, mutationsPerDay, exchangesP
     mutationsPerDay * 30 + // hub read per mutation
     exchangesPerDay * 7 * 30 +
     (exchangesPerDay * 12 + idleFirstPerDay * 12) * 30; // pending polls
-  const advanced = exchangesPerDay * 7 * 30 + mutationsPerDay * 30;
+  const advanced = exchangesPerDay * 13 * 30 + mutationsPerDay * 30;
   return { simple: Math.round(simple), advanced: Math.round(advanced) };
 }
 
@@ -332,12 +448,12 @@ console.log(`  OLD 1min poll, 3 Blob reads/min : ${oldPollSimple.toLocaleString(
 console.log(`  5s polls 24/7                   : ${invocations247_5s.toLocaleString()} invocations [${CAP.invocations.toLocaleString()}] = ${(100 * invocations247_5s / CAP.invocations).toFixed(0)}% of cap before app traffic`);
 console.log(`  Adaptive (60s idle, 5s active)  : ~${adaptiveInvocations.toLocaleString()} invocations = ${(100 * adaptiveInvocations / CAP.invocations).toFixed(1)}% of cap; idle Blob verify ≤${idleVerifyCeiling.toLocaleString()} simple`);
 console.log(`  Typical use model               : ${typical.simple.toLocaleString()} simple, ${typical.advanced.toLocaleString()} advanced`);
-console.log(`  Heavy use model                 : ${heavy.simple.toLocaleString()} simple, ${heavy.advanced.toLocaleString()} advanced`);
+console.log(`  Heavy use model                 : ${heavy.simple.toLocaleString()} simple, ${heavy.advanced.toLocaleString()} advanced (above advanced-op cap)`);
 
 check("old design would throttle", oldPollSimple > CAP.simple);
 check("adaptive invocations have headroom", adaptiveInvocations < CAP.invocations / 4);
 check("typical model under Blob caps", typical.simple < CAP.simple && typical.advanced < CAP.advanced);
-check("heavy model under Blob caps", heavy.simple < CAP.simple && heavy.advanced < CAP.advanced,
+check("heavy model exposes advanced-op cap pressure", heavy.simple < CAP.simple && heavy.advanced > CAP.advanced,
   `simple ${heavy.simple}/${CAP.simple}, advanced ${heavy.advanced}/${CAP.advanced}`);
 
 console.log(failures ? `\n${failures} FAILURE(S)` : "\nAll polling-economics checks passed.");

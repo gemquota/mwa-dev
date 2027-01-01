@@ -1,0 +1,29 @@
+name: Hosted integrity
+
+on:
+  push:
+    branches:
+      - main
+      - "hardening/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hosted-integrity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check backup CLI syntax
+        run: node --check scripts/hosted-backup.mjs
+      - name: Verify encrypted backup format
+        run: node scripts/verify-hosted-backup.mjs
+      - name: Verify hosted storage, auth and polling
+        run: node scripts/verify-hosted-polling.mjs

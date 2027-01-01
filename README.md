@@ -94,6 +94,49 @@ connectors refuse honestly and stay in the Space. The read-only
 standalone shim (`client/src/standalone.tsx`, sample content) is
 only for `file:` / `?standalone=1` now.
 
+## Hosted mutation serialization
+
+All hosted mutation paths now require a shared Upstash Redis REST lock so
+concurrent Vercel function instances cannot independently read and overwrite
+the same Blob snapshots. Configure `MWA_LOCK_REST_URL` and
+`MWA_LOCK_REST_TOKEN` in the Vercel project before enabling writes. Without
+the lock service, mutations return HTTP 503 and fail closed; read-only
+actions remain available. The shared Redis service also backs per-IP
+login/setup throttling and server-side session revocation (logout revokes one
+token; auth reset rotates the session epoch). CORS is restricted to the
+production Pages/Vercel origins and explicit local development origins. The
+lock serializes cooperating writers but does not make the separate Blob
+document writes atomic. Crash recovery and a transactional database remain
+open work. See
+[`review-batch/HOSTED-STORAGE-INTEGRITY.md`](review-batch/HOSTED-STORAGE-INTEGRITY.md).
+
+## Encrypted hosted backup and restore
+
+Use `scripts/hosted-backup.mjs` for a lock-coordinated encrypted snapshot of
+the private hub, messages, agent tasks and authentication record. The archive
+uses AES-256-GCM and is written with owner-only file permissions.
+
+Set these environment variables locally (never commit them):
+
+- `BLOB_READ_WRITE_TOKEN` for the private Blob store; set `BLOB_STORE_ID`\n  only if the store ID cannot be inferred from the token.
+- `MWA_LOCK_REST_URL` and `MWA_LOCK_REST_TOKEN` for the same Upstash Redis
+  lock used by the hosted API.
+- `MWA_BACKUP_KEY`: 64 hex characters representing 32 random bytes.
+
+Commands:
+
+```sh
+node scripts/hosted-backup.mjs backup ./mwa-hosted-backup.json.enc
+node scripts/hosted-backup.mjs restore ./mwa-hosted-backup.json.enc --confirm
+```
+
+Restore is destructive and requires explicit `--confirm`. It rotates the
+session epoch, revoking all previous user sessions. Keep the backup key
+separately from the encrypted archive. The script coordinates with the same
+mutation lock and operation journal as the server; do not restore by manually
+overwriting Blob objects. Crypto/format tests do not replace a live restore
+rehearsal.
+
 ## Gang wired into the hosted hub
 
 Gang answers on the hosted hub through a durable agent-task queue
@@ -150,17 +193,16 @@ whether polls can run every 5s. Answers, measured by
   usually discovered within ~1 min, worst case ~15 min (recycle
   + reconciliation window); once talking, ~5s discovery. Agent
   run time is on top of both.
-- **Budget including app use** (30-day model; per-exchange ops
-  measured: send 3 reads+3 writes, claim 2+2, reply 2+2 — claim/
-  reply skip the hub doc; hosted client polls getState at 180s,
-  pending thread at 45s; getThread reads the tasks doc only when
-  the thread has agent payloads). Typical (app open 1h/day, 10
-  thread opens, 10 mutations, 3 exchanges/day): ~6,600 simple /
-  ~930 advanced. Heavy (2h, 20, 20, 5/day): ~9,750 simple /
-  ~1,650 advanced — under the ~10k/~2k caps, but simple-op
-  headroom is thin at heavy use; the next lever if that bites is
-  consolidating the three Blob docs or a paid tier, not faster
-  polling.
+- **Budget including app use** (30-day model; journaled
+  multi-document commits: send 3 reads + 4 puts + 1 delete,
+  claim 2 reads + 3 puts + 1 delete, reply 2 reads + 3 puts + 1
+  delete — 7 simple + 13 advanced operations per exchange; claim/
+  reply skip the hub doc. Typical (app open 1h/day, 10 thread
+  opens, 10 mutations, 3 exchanges/day): ~6,600 simple / ~1,470
+  advanced. Heavy (2h, 20, 20, 5/day): ~9,750 simple / ~2,550
+  advanced, above the ~2k advanced-op cap. Journal recovery is
+  deliberately durable rather than free; heavy use needs a higher
+  Blob tier or migration to a transactional database.
 
 Auth is split three ways: Dayne's password session reads/writes
 the hub but cannot reach the `__agent_*` actions; the agent token
