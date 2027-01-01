@@ -2005,12 +2005,12 @@ export default async function handler(req, res) {
     }
 
     if (action === "__login") {
+      await enforceLoginRateLimit(req);
       const auth = await blobGet(AUTH_PATH);
       if (!auth) {
         res.status(409).json({ error: "Hosted hub isn't claimed yet. Use the setup code first." });
         return;
       }
-      await enforceLoginRateLimit(req);
       const password = String(args.password ?? "");
       if (!safeEqual(hashPassword(password, auth.salt), auth.hash)) {
         await sleep(600);
